@@ -16,7 +16,7 @@ for reproducibility.
 
 from __future__ import annotations
 
-import argparse, contextlib, copy, datetime as dt, gc, json, math, os, pickle, random, shutil, sys, subprocess, time
+import argparse, contextlib, copy, datetime as dt, gc, hashlib, json, math, os, pickle, random, shutil, sys, subprocess, time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -33,10 +33,9 @@ import torch.nn.functional as F
 from .s01_Core import SigFormerCore
 from . import s02_Data as data_v9
 from .s03_Util_train import (
-    ProgressMeter, StepTimer, curriculum, str2bool, current_stamp, seed_everything,
-    copy_run_sources, save_pickle, load_pickle, model_without_parallel,
-    should_use_data_parallel, model_parameter_summary, build_ref_bank, training_ref_bank,
-    batch_from_curriculum, build_eval_data, ensure_dir, json_safe, format_seconds,
+    ProgressMeter, StepTimer, curriculum, str2bool, current_stamp,
+    copy_run_sources, load_pickle, model_without_parallel,
+    model_parameter_summary, parse_cosmic_paths, eval_configs, ensure_dir, json_safe, format_seconds,
     loss__mse, plot_learn_curve, print_log,
 )
 from .s04_Util_apply import (
@@ -46,33 +45,17 @@ from .s04_Util_apply import (
     sum_scale,
 )
 
+from datetime import datetime
+import random
+
+
+
 SCRIPT_DIR = Path(__file__).resolve().parent
 
 
 # ============================================================
 # CLI helpers and training utilities
 # ============================================================
-
-
-# ============================================================
-# Curriculum
-# ============================================================
-
-
-# ============================================================
-# define classes and functions: reference bank / data generation
-# ============================================================
-
-
-# COSMIC can be built from one or more bundled/user paths. Duplicate
-# signature IDs are dropped after the first occurrence, so mixing genome/version
-# files does not silently create repeated SBS1/SBS2/etc. clones.
-
-
-# ============================================================
-# define classes and functions: tensor conversion / losses
-# ============================================================
-
 
 def batch_to_tensors(batch: Dict[str, Any], device: torch.device, mode: str = "high_prior") -> Dict[str, torch.Tensor]:
     """Convert a generated batch into model tensors.
@@ -546,8 +529,15 @@ def eval_one_epoch(
                 sm = df_metrics_by_sample(true_compo, pred_compo_eval, true_recon_known, pred_recon_known)
                 meta_sm = batch["M_sampl_meta"].reindex(sm.index)
                 sm["has_ood"] = meta_sm["n_ood"].astype(float) > 0
-                default_src = pd.Series(np.where(sm["has_ood"].to_numpy(dtype=bool), "ood", "none"), index=sm.index)
-                sm["ood_source_label"] = meta_sm["ood_source_label"].astype(object).where(meta_sm["ood_source_label"].notna(), default_src).astype(str).to_numpy()
+                default_src = pd.Series(
+                    np.where(sm["has_ood"].to_numpy(dtype=bool), str(rec.get("ood_source", "ood")), "none"),
+                    index=sm.index, dtype=object,
+                )
+                if "ood_source_label" in meta_sm.columns:
+                    src = meta_sm["ood_source_label"].astype(object).where(meta_sm["ood_source_label"].notna(), default_src)
+                else:
+                    src = default_src
+                sm["ood_source_label"] = src.astype(str).to_numpy()
                 sm["depth"], sm["noise"], sm["mode"], sm["epoch"] = str(rec["depth"]), str(rec["noise"]), mode, int(epoch)
                 sample_metric_rows.append(sm)
         meter.update(i)
@@ -609,8 +599,6 @@ def eval_one_epoch(
 # ============================================================
 # parse arguments
 # ============================================================
-from datetime import datetime
-import random
 
 default_seed = (int(datetime.now().strftime("%Y%m%d%H%M%S"))
                 + random.randint(0, 999999)) % (2**32)
@@ -619,16 +607,18 @@ parser = argparse.ArgumentParser(description="Train SigFormer on synthetic mutat
 parser.add_argument("--out_dir", default="run_09_sigformer_v9")
 parser.add_argument("--device", default="cuda")
 parser.add_argument("--seed", type=int, default=default_seed)
-parser.add_argument("--cosmic_path", default="")
-parser.add_argument("--cosmic_paths", default="", help="Comma-separated COSMIC files; default uses the newest bundled hg38 reference. Use 'all' only when multiple bundled versions are intentionally required.")
+parser.add_argument("--reference_path", default="", help="Preferred v8.3 option: one fundamental SBS96 reference (COSMIC alone or COSMIC + custom/de-novo signatures).")
+parser.add_argument("--reference_paths", default="", help="Comma-separated fundamental SBS96 references; rows are merged with first occurrence of each signature retained.")
+parser.add_argument("--cosmic_path", default="", help="Backward-compatible alias for --reference_path.")
+parser.add_argument("--cosmic_paths", default="", help="Backward-compatible alias for --reference_paths; 'all' keeps the historical bundled-COSMIC behavior.")
 parser.add_argument("--n_eps", type=int, default=500)
 parser.add_argument("--n_bch", type=int, default=1000)
 parser.add_argument("--bch_size", type=int, default=64)
 parser.add_argument("--lr_base", type=float, default=4e-4)
 parser.add_argument("--lr_warm_ep", type=int, default=5)
 parser.add_argument("--lr_cool_ep", type=int, default=150)
-parser.add_argument("--lambda_compo", type=float, default=3.0)
-parser.add_argument("--lambda_recon", type=float, default=1.0)
+parser.add_argument("--lambda_compo", type=float, default=1.0)
+parser.add_argument("--lambda_recon", type=float, default=0.20)
 parser.add_argument("--lambda_ood", type=float, default=0.20)
 parser.add_argument("--grad_clip", type=float, default=1.0)
 parser.add_argument("--weight_decay", type=float, default=1e-4)
@@ -644,7 +634,6 @@ parser.add_argument("--residual_logit_bias_init", type=float, default=-2.0)
 parser.add_argument("--residual_evidence", type=str2bool, default=True, help="Accepted for run-script compatibility; residual token is controlled by model use_tok_ood.")
 parser.add_argument("--residual_evidence_scale", type=float, default=50000.0, help="Accepted for run-script compatibility; current core uses internal depth scaling.")
 parser.add_argument("--pretrained", default="")
-parser.add_argument("--use_data_parallel", type=str2bool, default=False, help="True uses DataParallel only when CUDA and >1 visible GPUs are available.")
 parser.add_argument("--amp", type=str2bool, default=True)
 parser.add_argument("--log_points_per_epoch", type=int, default=200)
 parser.add_argument("--profile_timing", type=str2bool, default=False, help="Record train/eval timing by script/function/stage.")
@@ -675,15 +664,8 @@ parser.add_argument("--train_ood_cosmic_fraction", type=float, default=None, hel
 parser.add_argument("--ood_min_compo", type=float, default=0.05, help="Minimum forced OOD mass for generated OOD samples.")
 parser.add_argument("--save_every", type=int, default=10)
 parser.add_argument("--num_threads", type=int, default=8)
-parser.add_argument("--smoke", type=str2bool, default=False)
+parser.add_argument("--smoke", type=str2bool, default=False, help="Run a one-batch CPU/GPU sanity check with a tiny model/data bank.")
 args = parser.parse_args()
-if args.train_ood_cosmic_fraction is not None:
-    args.pcOOD_cosmic_fraction = float(args.train_ood_cosmic_fraction)
-
-
-# ============================================================
-# setup output directories and log
-# ============================================================
 
 if args.smoke:
     args.n_eps = min(args.n_eps, 1)
@@ -700,46 +682,145 @@ if args.smoke:
     args.model_smp_n_lyr = min(args.model_smp_n_lyr, 1)
     args.model_ref_n_lyr = min(args.model_ref_n_lyr, 1)
     args.model_smp_ref_n_lyr = min(args.model_smp_ref_n_lyr, 1)
+    # Historical v8.0 smoke-loss weights are fixed so --smoke remains a
+    # backward-regression test even though normal v8.2 training defaults changed.
+    args.lambda_compo = 3.0
+    args.lambda_recon = 1.0
 
-seed_everything(int(args.seed))
+# One primary seed, explicit deterministic sub-streams.  We seed legacy/global
+# generators only where third-party code still depends on them; all SigFormer
+# batch/eval RNGs use derived integer seeds below.
+def _seed_for(*parts: Any) -> int:
+    payload = "|".join(map(str, (int(args.seed),) + parts)).encode("utf-8")
+    return int.from_bytes(hashlib.blake2b(payload, digest_size=8).digest(), "little") % (2**31 - 1)
+
+SEED_STREAMS = {
+    "python": int(args.seed) if args.smoke else _seed_for("python"),
+    "numpy_legacy": int(args.seed) if args.smoke else _seed_for("numpy_legacy"),
+    "torch_cpu": int(args.seed) if args.smoke else _seed_for("torch_cpu"),
+    "torch_cuda": int(args.seed) if args.smoke else _seed_for("torch_cuda"),
+    # Smoke mode is a v8.0 backward-regression test; normal v8.2 training keeps
+    # independent derived RNG streams.
+    "reference_bank": int(args.seed) + 17 if args.smoke else _seed_for("reference_bank"),
+    "evaluation": int(args.seed) + 200919 if args.smoke else _seed_for("evaluation"),
+}
+random.seed(SEED_STREAMS["python"])
+np.random.seed(SEED_STREAMS["numpy_legacy"])
+torch.manual_seed(SEED_STREAMS["torch_cpu"])
+if torch.cuda.is_available():
+    torch.cuda.manual_seed_all(SEED_STREAMS["torch_cuda"])
+if args.train_ood_cosmic_fraction is not None:
+    args.pcOOD_cosmic_fraction = float(args.train_ood_cosmic_fraction)
+
+
+# ============================================================
+# setup output directories and log
+# ============================================================
+
 torch.set_num_threads(max(1, int(args.num_threads)))
 
-OUT_DIR = Path(args.out_dir).resolve()
-PATH_LOG = str(OUT_DIR / "train.log")
-OUT_SCRIPTS = OUT_DIR / "0_scripts"
-OUT_EVAL_DATA = OUT_DIR / "1_eval_data"
-OUT_WEIGHTS = OUT_DIR / "3_model_weights"
-OUT_EVAL_RESULT = OUT_DIR / "4_eval_result"
-OUT_EVAL_PLOTS = OUT_DIR / "5_eval_plots"
-for p in [OUT_DIR, OUT_SCRIPTS, OUT_EVAL_DATA, OUT_WEIGHTS, OUT_EVAL_RESULT, OUT_EVAL_PLOTS]:
+PATH_out__main = Path(args.out_dir).resolve()
+PATH_train_log = str(PATH_out__main / "train.log")
+PATH_code_back = PATH_out__main / "0_scripts"
+PATH_train_dat = PATH_out__main / "1_eval_data"
+PATH_check_pts = PATH_out__main / "3_model_weights"
+PATH_eval_outs = PATH_out__main / "4_eval_result"
+PATH_eval_figs = PATH_out__main / "5_eval_plots"
+for p in [PATH_out__main, PATH_code_back, PATH_train_dat, PATH_check_pts, PATH_eval_outs, PATH_eval_figs]:
     ensure_dir(p)
 
 TIMER = StepTimer(
     enabled=bool(args.profile_timing),
-    out_dir=OUT_DIR,
-    path_log=PATH_LOG,
+    out_dir=PATH_out__main,
+    path_log=PATH_train_log,
     device=None,
     batch_every=max(1, int(args.profile_batch_every)),
 )
 
-print_log("=" * 88, PATH_LOG, print_time=True)
-print_log("SigFormer training run started", PATH_LOG, print_time=True)
-print_log("=" * 88, PATH_LOG, print_time=True)
-print_log(f"random seed is {args.seed}", PATH_LOG, print_time=True)
-print_log(f"args: {json.dumps(json_safe(vars(args)), ensure_ascii=False, indent=2)}", PATH_LOG, print_time=False)
-with open(OUT_DIR / "run_config.json", "w", encoding="utf-8") as f:
+print_log("=" * 88, PATH_train_log, print_time=True)
+print_log("SigFormer training run started", PATH_train_log, print_time=True)
+print_log("=" * 88, PATH_train_log, print_time=True)
+print_log(f"primary random seed is {args.seed}; derived streams={json.dumps(SEED_STREAMS, sort_keys=True)}", PATH_train_log, print_time=True)
+print_log(f"args: {json.dumps(json_safe(vars(args)), ensure_ascii=False, indent=2)}", PATH_train_log, print_time=False)
+with open(PATH_out__main / "run_config.json", "w", encoding="utf-8") as f:
     json.dump(json_safe(vars(args)), f, indent=2, ensure_ascii=False)
-copy_run_sources(OUT_SCRIPTS, PATH_LOG)
+copy_run_sources(PATH_code_back, PATH_train_log)
 
 
 # ============================================================
 # build ref bank and eval data
 # ============================================================
 
-R_GRAND, M_GRAND = build_ref_bank(args, OUT_DIR, PATH_LOG, timer=TIMER)
-R_TRAIN, M_TRAIN = training_ref_bank(R_GRAND, M_GRAND)
-print_log(f"training ref bank: n_ref={R_TRAIN.shape[0]} (leaveout de novo excluded)", PATH_LOG, print_time=True)
-EVAL_PATHS = build_eval_data(R_GRAND, M_GRAND, OUT_EVAL_DATA, args, PATH_LOG, timer=TIMER)
+# Reference construction is orchestrated here, while all profile/count generation
+# is delegated to s02_Data.  There is intentionally no second generator in s03.
+COSMIC_PATHS = parse_cosmic_paths(args)
+_cosmic_frames = []
+_seen = set()
+for _path in COSMIC_PATHS:
+    _path = Path(_path)
+    if not _path.is_absolute():
+        _path = (Path(__file__).resolve().parents[1] / "resource" / _path).resolve()
+    _df = data_v9.standardize_refsig(data_v9.get_COSMIC(path=str(_path)))
+    _keep = [x for x in _df.index if str(x) not in _seen]
+    _cosmic_frames.append(_df.loc[_keep])
+    _seen.update(map(str, _keep))
+R_COSMIC = data_v9.standardize_refsig(pd.concat(_cosmic_frames, axis=0))
+_n_seen, _n_leave = int(args.n_mock), int(args.n_mock_leaveout)
+R_GRAND, M_GRAND = data_v9.build_grand_ref_pool(
+    R_COSMIC, n_mock=_n_seen + _n_leave, random_state=SEED_STREAMS["reference_bank"], verbose=False,
+    max_trials=int(args.mock_max_trials), combo_bank_size=int(args.mock_combo_bank_size),
+    cosine_max=float(args.mock_cosine_max), combo_cosine_max=float(args.mock_combo_cosine_max),
+)
+M_GRAND = M_GRAND.copy()
+M_GRAND["is_seen_denovo"] = False
+M_GRAND["is_leaveout_denovo"] = False
+_mock_names = M_GRAND.index[M_GRAND["is_mock"].fillna(False).astype(bool)].tolist()
+M_GRAND.loc[_mock_names[:_n_seen], "is_seen_denovo"] = True
+M_GRAND.loc[_mock_names[_n_seen:_n_seen + _n_leave], "is_leaveout_denovo"] = True
+M_GRAND["ref_role"] = np.where(M_GRAND["is_cosmic"].fillna(False), "cosmic",
+                       np.where(M_GRAND["is_leaveout_denovo"], "leaveout_denovo", "seen_denovo"))
+_keep_train = ~M_GRAND["is_leaveout_denovo"].astype(bool)
+R_TRAIN, M_TRAIN = R_GRAND.loc[_keep_train].copy(), M_GRAND.loc[_keep_train].copy()
+with open(PATH_out__main / "ref_bank.pkl", "wb") as _f:
+    pickle.dump({"R_grand": R_GRAND, "M_grand": M_GRAND, "cosmic_paths": [str(x) for x in COSMIC_PATHS]}, _f)
+R_GRAND.to_csv(PATH_out__main / "ref_bank__R_grand.tsv", sep="\t")
+M_GRAND.to_csv(PATH_out__main / "ref_bank__M_grand.tsv", sep="\t")
+print_log(f"training ref bank: n_ref={R_TRAIN.shape[0]} (fundamental + train-seen mocks; leaveout mocks excluded)", PATH_train_log, print_time=True)
+
+# Fixed evaluation batches are also generated only through s02_Data.generate_single_batch.
+_manifest = PATH_train_dat / "eval_manifest.tsv"
+if _manifest.exists() and not args.rebuild_eval:
+    EVAL_PATHS = pd.read_csv(_manifest, sep="\t").to_dict("records")
+else:
+    ensure_dir(PATH_train_dat)
+    EVAL_PATHS, _k = [], 0
+    for _rec in eval_configs(int(args.eval_bch_size or args.bch_size), quick=bool(args.eval_quick), ood_min_compo=float(args.ood_min_compo)):
+        for _j in range(int(args.eval_n_bch)):
+            _cfg = copy.deepcopy(_rec["config"])
+            _cfg["n_cosmic_per_batch"] = int(args.n_cosmic_per_batch)
+            _cfg["n_seen_denovo_per_batch"] = int(args.n_seen_denovo_per_batch)
+            _cfg["force_ood_role"] = "" if _rec["ood_source"] == "none" else _rec["ood_source"]
+            _cfg["perturb_basis"] = bool(args.eval_perturb_basis)
+            _cfg["basis_perturb_conc"] = float(args.basis_perturb_conc)
+            _cfg["basis_perturb_mix"] = float(args.basis_perturb_mix)
+            _cfg["basis_perturb_mix_denovo"] = args.basis_perturb_mix_denovo
+            if args.smoke:
+                _batch = data_v9.generate_train_eval_batch_v80(
+                    R_GRAND, M_GRAND, config=_cfg, random_state=int(args.seed) + 200919 + _k,
+                    batch_id=f"eval_{_k:05d}", ood_source_mode=_rec["ood_source"],
+                    basis_perturb=bool(args.eval_perturb_basis),
+                    basis_perturb_conc=float(args.basis_perturb_conc),
+                    basis_perturb_mix=float(args.basis_perturb_mix),
+                    basis_perturb_mix_denovo=args.basis_perturb_mix_denovo)
+            else:
+                _batch = data_v9.generate_single_batch(R_GRAND, M_GRAND, config=_cfg,
+                    random_state=_seed_for("eval", _k), batch_id=f"eval_{_k:05d}")
+            _dir = ensure_dir(PATH_train_dat / f"src_{_rec['ood_source']}__depth_{_rec['depth'].replace('-', '_')}__noise_{_rec['noise'].replace('.', 'p').replace('-', '_')}")
+            _written = data_v9.export_batch(_batch, str(_dir), prefix=f"eval_{_k:05d}", formats=("pkl", "tsv"), sigprofiler=True)
+            EVAL_PATHS.append({"depth": _rec["depth"], "noise": _rec["noise"], "ood_source": _rec["ood_source"],
+                               "batch_id": f"eval_{_k:05d}", "pkl": _written["pkl"], "sigprofiler": _written.get("sigprofiler", "")})
+            _k += 1
+    pd.DataFrame(EVAL_PATHS).to_csv(_manifest, sep="\t", index=False)
 
 
 # ============================================================
@@ -747,38 +828,37 @@ EVAL_PATHS = build_eval_data(R_GRAND, M_GRAND, OUT_EVAL_DATA, args, PATH_LOG, ti
 # ============================================================
 
 if args.device == "cuda" and not torch.cuda.is_available():
-    print_log("requested cuda but no CUDA is visible; falling back to CPU", PATH_LOG, print_time=True)
+    print_log("requested cuda but no CUDA is visible; falling back to CPU", PATH_train_log, print_time=True)
 DEVICE = torch.device("cuda" if args.device == "cuda" and torch.cuda.is_available() else "cpu")
 TIMER.set_device(DEVICE)
 
-MODEL = SigFormerCore(
+_pretrained_ckpt = torch.load(args.pretrained, map_location="cpu") if args.pretrained else None
+_pre_args = _pretrained_ckpt.get("args", {}) if isinstance(_pretrained_ckpt, dict) else {}
+# A fine-tuning run inherits architecture-defining checkpoint settings so a
+# caller does not have to manually repeat d_model/head/layer arguments.
+_model_cfg = dict(
     n_chann=96,
-    d_model=int(args.model_d_model),
-    n_heads=int(args.model_n_heads),
-    n_L_smp=int(args.model_smp_n_lyr),
-    n_L_ref=int(args.model_ref_n_lyr),
-    n_L_smp_ref=int(args.model_smp_ref_n_lyr),
-    mlp_ratio=float(args.model_mlp_ratio),
-    dropout=float(args.model_dropout),
-    simplex=args.simplex,
-    use_tok_ood=bool(args.residual_evidence),
+    d_model=int(_pre_args.get("model_d_model", args.model_d_model)),
+    n_heads=int(_pre_args.get("model_n_heads", args.model_n_heads)),
+    n_L_smp=int(_pre_args.get("model_smp_n_lyr", args.model_smp_n_lyr)),
+    n_L_ref=int(_pre_args.get("model_ref_n_lyr", args.model_ref_n_lyr)),
+    n_L_smp_ref=int(_pre_args.get("model_smp_ref_n_lyr", args.model_smp_ref_n_lyr)),
+    mlp_ratio=float(_pre_args.get("model_mlp_ratio", args.model_mlp_ratio)),
+    dropout=float(_pre_args.get("model_dropout", args.model_dropout)),
+    simplex=str(_pre_args.get("simplex", args.simplex)),
+    use_tok_ood=bool(_pre_args.get("residual_evidence", args.residual_evidence)),
     residual_init="zero_sample_depth",
-    ood_lg_bias_init=float(args.residual_logit_bias_init),
+    ood_lg_bias_init=float(_pre_args.get("residual_logit_bias_init", args.residual_logit_bias_init)),
 )
-
-if args.pretrained:
-    ckpt = torch.load(args.pretrained, map_location="cpu")
-    state = ckpt.get("model_state", ckpt)
-    MODEL.load_state_dict(state, strict=False)
-    print_log(f"loaded pretrained weights from {args.pretrained}", PATH_LOG, print_time=True)
+MODEL = SigFormerCore(**_model_cfg)
+if _pretrained_ckpt is not None:
+    state = _pretrained_ckpt.get("model_state", _pretrained_ckpt)
+    state = {k.replace("module.", "", 1): v for k, v in state.items() if torch.is_tensor(v)}
+    MODEL.load_state_dict(state, strict=True)
+    args.simplex = _model_cfg["simplex"]
+    print_log(f"loaded pretrained weights for fine-tuning from {args.pretrained}", PATH_train_log, print_time=True)
 
 MODEL = MODEL.to(DEVICE)
-_use_dp, _dp_reason = should_use_data_parallel(args.use_data_parallel, DEVICE)
-if _use_dp:
-    MODEL = nn.DataParallel(MODEL)
-    print_log(f"DataParallel activated ({_dp_reason})", PATH_LOG, print_time=True)
-else:
-    print_log(f"DataParallel not activated ({_dp_reason})", PATH_LOG, print_time=True)
 
 OPTIM = torch.optim.AdamW(MODEL.parameters(), lr=float(args.lr_base), weight_decay=float(args.weight_decay))
 use_amp = bool(args.amp and DEVICE.type == "cuda")
@@ -806,14 +886,14 @@ CUR = curriculum(
     n_seen_denovo_per_batch=int(args.n_seen_denovo_per_batch),
 )
 
-print_log("model initialized", PATH_LOG, print_time=True)
-print_log(str(model_without_parallel(MODEL)), PATH_LOG, print_time=False)
+print_log("model initialized", PATH_train_log, print_time=True)
+print_log(str(model_without_parallel(MODEL)), PATH_train_log, print_time=False)
 param_df = model_parameter_summary(MODEL)
-param_df.to_csv(OUT_DIR / "model_parameter_summary.tsv", sep="\t", index=False)
+param_df.to_csv(PATH_out__main / "model_parameter_summary.tsv", sep="\t", index=False)
 trainable = int(param_df.loc[param_df["trainable"], "n_parameters"].sum())
 total = int(param_df["n_parameters"].sum())
 size_mb = float(param_df["size_MB_fp32"].sum())
-print_log(f"model parameters: total={total:,}, trainable={trainable:,}, non_trainable={total-trainable:,}, fp32_size={size_mb:.2f} MB", PATH_LOG, print_time=True)
+print_log(f"model parameters: total={total:,}, trainable={trainable:,}, non_trainable={total-trainable:,}, fp32_size={size_mb:.2f} MB", PATH_train_log, print_time=True)
 
 
 # ============================================================
@@ -828,7 +908,7 @@ log_every = max(1, int(args.n_bch) // 4)
 record_every = max(1, int(args.n_bch) // max(1, int(args.log_points_per_epoch)))
 
 header = "time                 epoch       batch       pct         loss      compo      recon        ood       grad         lr    ood%"
-print_log(header, PATH_LOG, print_time=False)
+print_log(header, PATH_train_log, print_time=False)
 
 for epoch in range(1, int(args.n_eps) + 1):
     MODEL.train()
@@ -838,18 +918,24 @@ for epoch in range(1, int(args.n_eps) + 1):
     running = {"loss_total": [], "loss_compo": [], "loss_recon": [], "loss_ood": [], "grad_norm": []}
 
     for b in range(1, int(args.n_bch) + 1):
-        batch_seed = int(args.seed) + epoch * 100000 + b
-        with TIMER.block("s05_Train.py", "batch_from_curriculum", "total", epoch=epoch, batch=b):
-            batch = batch_from_curriculum(
-                R_TRAIN,
-                M_TRAIN,
-                cur_cfg,
-                seed=batch_seed,
-                batch_id=f"train_ep{epoch:04d}_b{b:05d}",
-                timer=TIMER,
-                epoch=epoch,
-                batch_num=b,
-            )
+        batch_seed = (int(args.seed) + epoch * 100000 + b + 1009) if args.smoke else _seed_for("train_batch", epoch, b)
+        with TIMER.block("s02_Data.py", "generate_single_batch", "total", epoch=epoch, batch=b):
+            _train_cfg = copy.deepcopy(cur_cfg["data_config"])
+            _train_cfg["perturb_basis"] = bool(cur_cfg.get("perturb_basis", False))
+            _train_cfg["basis_perturb_conc"] = float(cur_cfg.get("basis_perturb_conc", 50000.0))
+            _train_cfg["basis_perturb_mix"] = float(cur_cfg.get("basis_perturb_mix", 0.020))
+            _train_cfg["basis_perturb_mix_denovo"] = cur_cfg.get("basis_perturb_mix_denovo", None)
+            if args.smoke:
+                batch = data_v9.generate_train_eval_batch_v80(
+                    R_TRAIN, M_TRAIN, config=cur_cfg["data_config"], random_state=batch_seed,
+                    batch_id=f"train_ep{epoch:04d}_b{b:05d}", ood_source_mode="train_mixed",
+                    basis_perturb=bool(cur_cfg.get("perturb_basis", False)),
+                    basis_perturb_conc=float(cur_cfg.get("basis_perturb_conc", 50000.0)),
+                    basis_perturb_mix=float(cur_cfg.get("basis_perturb_mix", 0.020)),
+                    basis_perturb_mix_denovo=cur_cfg.get("basis_perturb_mix_denovo", None))
+            else:
+                batch = data_v9.generate_single_batch(R_TRAIN, M_TRAIN, config=_train_cfg, random_state=batch_seed,
+                                                      batch_id=f"train_ep{epoch:04d}_b{b:05d}")
         with TIMER.block("s05_Train.py", "batch_to_tensors", "dataframe_to_cuda_tensors", epoch=epoch, batch=b, n_ref=batch["R_refsigpool"].shape[0]):
             tensors = batch_to_tensors(batch, DEVICE, mode="high_prior")
         with TIMER.block("s05_Train.py", "optimizer", "zero_grad", epoch=epoch, batch=b):
@@ -878,22 +964,20 @@ for epoch in range(1, int(args.n_eps) + 1):
 
         bsz = int(tensors["X"].shape[0])
         sample_seen += bsz
-        row = {
-            "epoch": epoch,
-            "batch": b,
-            "sample_seen": sample_seen,
-            "wall_time": dt.datetime.now().strftime("%H:%M:%S"),
-            "time_elapsed_sec": time.time() - run_t0,
-            "lr": cur_cfg["lr"],
-            "pcOOD": cur_cfg["data_config"]["pcOOD"],
-            "grad_norm": gnorm,
-            "loss_total": float(losses["loss_total"].detach().cpu()),
-            "loss_compo": float(losses["loss_compo"].detach().cpu()),
-            "loss_recon": float(losses["loss_recon"].detach().cpu()),
-            "loss_ood": float(losses["loss_ood"].detach().cpu()),
-            "loss_ood_mse": float(losses["loss_ood_mse"].detach().cpu()),
-            "loss_ood_fp": float(losses["loss_ood_fp"].detach().cpu()),
-        }
+        row = {"epoch": epoch,
+               "batch": b,
+               "sample_seen": sample_seen,
+               "wall_time": dt.datetime.now().strftime("%H:%M:%S"),
+               "time_elapsed_sec": time.time() - run_t0,
+               "lr": cur_cfg["lr"],
+               "pcOOD": cur_cfg["data_config"]["pcOOD"],
+               "grad_norm": gnorm,
+               "loss_total": float(losses["loss_total"].detach().cpu()),
+               "loss_compo": float(losses["loss_compo"].detach().cpu()),
+               "loss_recon": float(losses["loss_recon"].detach().cpu()),
+               "loss_ood": float(losses["loss_ood"].detach().cpu()),
+               "loss_ood_mse": float(losses["loss_ood_mse"].detach().cpu()),
+               "loss_ood_fp": float(losses["loss_ood_fp"].detach().cpu()),}
         for k in running:
             running[k].append(float(row[k]))
         if b % record_every == 0 or b == 1 or b == int(args.n_bch):
@@ -905,7 +989,7 @@ for epoch in range(1, int(args.n_eps) + 1):
                 f"{np.mean(running['loss_total']):>10.6f} {np.mean(running['loss_compo']):>10.6f} "
                 f"{np.mean(running['loss_recon']):>10.6f} {np.mean(running['loss_ood']):>10.6f} "
                 f"{np.mean(running['grad_norm']):>10.4f} {cur_cfg['lr']:>10.3g} {100*cur_cfg['data_config']['pcOOD']:>6.1f}",
-                PATH_LOG,
+                PATH_train_log,
                 print_time=False,
             )
 
@@ -915,17 +999,17 @@ for epoch in range(1, int(args.n_eps) + 1):
             gc.collect()
 
     df_curve = pd.DataFrame(curve_rows)
-    df_curve.to_csv(OUT_DIR / "learning_curve.tsv", sep="\t", index=False)
+    df_curve.to_csv(PATH_out__main / "learning_curve.tsv", sep="\t", index=False)
     eval_df_for_curve = pd.concat(eval_history, axis=0, ignore_index=True) if eval_history else None
     plot_learn_curve(
         df_curve,
-        OUT_DIR / "learning_curve.png",
+        PATH_out__main / "learning_curve.png",
         df_eval=eval_df_for_curve,
         finished_ep=epoch,
         total_samples=int(args.n_eps) * int(args.n_bch) * int(args.bch_size),
     )
     plt.close("all")
-    print_log(f"epoch {epoch:04d} finished in {format_seconds(time.time() - ep_t0)}", PATH_LOG, print_time=True)
+    print_log(f"epoch {epoch:04d} finished in {format_seconds(time.time() - ep_t0)}", PATH_train_log, print_time=True)
     TIMER.flush()
     TIMER.log_epoch_summary(epoch)
 
@@ -937,21 +1021,20 @@ for epoch in range(1, int(args.n_eps) + 1):
             "optimizer_state": OPTIM.state_dict(),
             "args": json_safe(vars(args)),
             "curriculum": asdict(CUR.cfg),
-            "ref_bank_path": str(OUT_DIR / "ref_bank.pkl"),
+            "ref_bank_path": str(PATH_out__main / "ref_bank.pkl"),
         }
-        torch.save(ckpt, OUT_WEIGHTS / f"sigformer_v9_epoch_{epoch:04d}.pt")
-        save_pickle(ckpt, OUT_WEIGHTS / f"sigformer_v9_epoch_{epoch:04d}.pkl")
-        print_log(f"checkpoint saved for epoch={epoch:04d}", PATH_LOG, print_time=True)
+        torch.save(ckpt, PATH_check_pts / f"sigformer_v9_epoch_{epoch:04d}.pt")
+        print_log(f"checkpoint saved for epoch={epoch:04d}", PATH_train_log, print_time=True)
 
     if epoch % int(args.eval_every) == 0 or epoch == int(args.n_eps):
-        out_result_epoch = OUT_EVAL_RESULT / f"epoch_{epoch:04d}"
+        out_result_epoch = PATH_eval_outs / f"epoch_{epoch:04d}"
         df_eval = eval_one_epoch(
             MODEL,
             EVAL_PATHS,
             DEVICE,
             out_result_epoch,
-            OUT_EVAL_PLOTS,
-            PATH_LOG,
+            PATH_eval_figs,
+            PATH_train_log,
             epoch,
             sample_seen,
             simplex=args.simplex,
@@ -960,16 +1043,16 @@ for epoch in range(1, int(args.n_eps) + 1):
         eval_history.append(df_eval)
         TIMER.flush()
         TIMER.log_epoch_summary(epoch)
-        pd.concat(eval_history, axis=0, ignore_index=True).to_csv(OUT_DIR / "eval_history.tsv", sep="\t", index=False)
+        pd.concat(eval_history, axis=0, ignore_index=True).to_csv(PATH_out__main / "eval_history.tsv", sep="\t", index=False)
         df_curve = pd.DataFrame(curve_rows)
         plot_learn_curve(
             df_curve,
-            OUT_DIR / "learning_curve.png",
+            PATH_out__main / "learning_curve.png",
             df_eval=pd.concat(eval_history, axis=0, ignore_index=True),
             finished_ep=epoch,
             total_samples=int(args.n_eps) * int(args.n_bch) * int(args.bch_size),
         )
         plt.close("all")
-        print_log(header, PATH_LOG, print_time=False)
+        print_log(header, PATH_train_log, print_time=False)
 
-print_log("training completed", PATH_LOG, print_time=True)
+print_log("training completed", PATH_train_log, print_time=True)

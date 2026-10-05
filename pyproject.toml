@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "SigFormer"
-version = "0.1.0"
+version = "8.3.0"
 description = "SigFormer mutational-signature decomposition, benchmarking, and cohort-analysis toolkit"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -34,6 +34,9 @@ analysis = [
   "leidenalg",
   "igraph",
   "scikit-misc",
+  "seaborn",
+  "anndata",
+  "jupyterlab",
 ]
 
 [project.scripts]

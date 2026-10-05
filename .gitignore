@@ -14,6 +14,9 @@ benchmark_*/
 run_PCAWG/
 run_normal/
 run_template_mock/
+0_logs/
+run_train/
+z_run_*/
 _tmp/
 
 # Local validation reports can be regenerated.

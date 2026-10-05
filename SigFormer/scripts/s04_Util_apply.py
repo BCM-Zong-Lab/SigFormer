@@ -466,28 +466,7 @@ def _infer_plus_minus_groups(index, plus_group=None, minus_group=None):
     return plus_group, minus_group
 
 
-def PLOT_3nt_patterns(
-    df_3nt,
-    sample=None,
-    title="3nt_profile",
-    mode_numb="count",
-    maxy=None,
-    ax=None,
-    figsize=(12, 2.5),
-    mode_plot="one",
-    error_bar=False,
-    group_order=None,
-    hatch_list=None,
-    plus_group=None,
-    minus_group=None,
-    legend=True,
-    yscale="linear",
-    symlog_linthresh=None,
-    symlog_linscale=1.0,
-    symlog_base=10,
-    plusminus_scale="shared",
-    maxy_minus=None,
-):
+def PLOT_3nt_patterns(df_3nt, sample=None, title="3nt_profile", mode_numb="count", maxy=None, ax=None, figsize=(12, 2.5), mode_plot="one", error_bar=False, group_order=None, hatch_list=None, plus_group=None, minus_group=None, legend=True, yscale="linear", symlog_linthresh=None, symlog_linscale=1.0, symlog_base=10, plusminus_scale="shared", maxy_minus=None,):
     """
     Plot 96D trinucleotide profiles.
 
@@ -1094,27 +1073,6 @@ OOD_MASS_METHODS = set()
 GLOBAL_SIG_COLORS = {}  # legacy compatibility only; stacked bars never mutate or read this mapping
 
 
-def make_signature_colors(signatures, base_colors=None, alignment=None, like_mix=0.28):
-    """Create stable colors; source-like signatures inherit a tinted canonical color."""
-    base_colors = {} if base_colors is None else dict(base_colors)
-    alignment = pd.DataFrame() if alignment is None else alignment.copy()
-    palette = {}
-    fallback = ["#3c5a82", "#b44641", "#2d969b", "#f06937", "#6e5a7d", "#af9114", "#557882", "#a5236e"]
-    for position, signature in enumerate(map(str, signatures)):
-        if signature in base_colors:
-            palette[signature] = base_colors[signature]
-            continue
-        match = alignment.loc[alignment["aligned_signature"].astype(str).eq(signature)] if len(alignment) else pd.DataFrame()
-        parent = str(match.iloc[0]["matched_signature"]) if len(match) else None
-        if parent in base_colors and "_like" in signature:
-            rgb = np.asarray(to_rgb(base_colors[parent]))
-            tint = np.ones(3) if "MuSiCal" in signature else np.zeros(3)
-            palette[signature] = to_hex((1.0 - like_mix) * rgb + like_mix * tint)
-        else:
-            palette[signature] = fallback[position % len(fallback)]
-    palette.setdefault("OOD", "#bdbdbd")
-    palette.setdefault("Other", "#e2e2df")
-    return palette
 
 
 def geometry_metrics(raw_profile, DICT_res, k=35, max_pairs=200000, random_state=717, knn_graphs=None):
@@ -1189,28 +1147,6 @@ def dataframe_fingerprint(frame, digits=12):
     return hashlib.sha256("\x1e".join(payload).encode("utf-8")).hexdigest()
 
 
-def save_figure(fig, stem, dpi=220, formats=("png", "pdf"), close=False):
-    """Save a figure without silently destroying the live notebook object.
-
-    PNG is included for quick viewing. PDF and SVG remain vector outputs as long
-    as the plotted artists were not explicitly created with ``rasterized=True``.
-    ``close=False`` is intentional: callers can show the figure first and close
-    it explicitly afterwards, which makes ``plt.show()`` reliable in notebooks.
-    """
-    stem = Path(stem)
-    stem.parent.mkdir(parents=True, exist_ok=True)
-    saved = {}
-    for fmt in formats:
-        fmt = str(fmt).lower().lstrip(".")
-        path = stem.with_suffix(f".{fmt}")
-        kwargs = {"bbox_inches": "tight"}
-        if fmt == "png":
-            kwargs["dpi"] = dpi
-        fig.savefig(path, **kwargs)
-        saved[fmt] = path
-    if close:
-        plt.close(fig)
-    return saved
 
 
 def run_umap_representation(frame, metadata, tag, output_dir, params, reference_tag=None):
@@ -1800,6 +1736,50 @@ def _fit_pool(counts, fixed, pool_profiles, pool_mass, mask=None, init=None):
 # ============================================================
 # Necessity test
 # ============================================================
+def _fit_target_transfer(counts, fixed, source_shape, target_profiles, pool_mass, init=None):
+    """Optimize target exposure while keeping source proportions and total pool mass fixed."""
+    target_profiles = np.asarray(target_profiles, float)
+    k = target_profiles.shape[0]
+
+    if pool_mass <= EPS:
+        return np.zeros(k)
+
+    if init is None or len(init) != k:
+        init = np.zeros(k)
+    init = np.clip(np.asarray(init, float), 0, None)
+    if init.sum() > pool_mass:
+        init = init / init.sum() * pool_mass
+
+    def objective(w):
+        target_mass = float(np.sum(w))
+        q = fixed + (pool_mass - target_mass) * source_shape + w @ target_profiles
+        return _train_nll(counts, q, np.ones(len(counts), bool))
+
+    fit = minimize(
+        objective,
+        init,
+        method="SLSQP",
+        bounds=[(0, pool_mass)] * k,
+        constraints={"type": "ineq", "fun": lambda w: pool_mass - np.sum(w)},
+        options={"maxiter": 160, "ftol": 1e-10},
+    )
+
+    if not fit.success or not np.isfinite(fit.fun):
+        fit = minimize(
+            objective,
+            np.zeros(k),
+            method="SLSQP",
+            bounds=[(0, pool_mass)] * k,
+            constraints={"type": "ineq", "fun": lambda w: pool_mass - np.sum(w)},
+            options={"maxiter": 320, "ftol": 1e-10},
+        )
+
+    w = np.clip(fit.x, 0, None)
+    if w.sum() > pool_mass:
+        w = w / w.sum() * pool_mass
+    return w
+
+
 def replacement_test(df_profile,
                      df_compo,
                      df_refseq,
@@ -1809,14 +1789,21 @@ def replacement_test(df_profile,
                      score_scale=1e6,
 ):
     """
-    Restricted model: source only.
-    Full model: source + target.
+    Directional source-to-target replacement test conditional on the original decomposition.
 
-    Positive score:
-        deleting an originally present target worsens fit.
+    All signatures outside the source-plus-target pool are fixed at their original exposures,
+    and the total exposure within that pool is conserved.
 
-    Negative score:
-        adding an originally absent target improves fit.
+    If the target is originally present, all target exposure is transferred to the source
+    while preserving the original relative proportions among source signatures.
+
+    If the target is originally absent, source proportions are held fixed and target exposure
+    is optimized subject to nonnegative weights and conservation of the source-plus-target mass.
+    For a multi-signature target, the target-internal allocation is optimized jointly.
+
+    The signed deviance change is D_replacement - D_original. Positive values therefore mean
+    that the original attribution fits better; negative values mean that the replacement fits
+    better. x_composition is max(original_target, final_target).
     """
     source, target = _as_list(sig_source), _as_list(sig_target)
     ref = _normalize_ref(df_refseq)
@@ -1846,59 +1833,64 @@ def replacement_test(df_profile,
     pos = {s: i for i, s in enumerate(ref.index)}
     source_idx = [pos[s] for s in source]
     target_idx = [pos[s] for s in target]
-
     pool = source + target
     pool_idx = [pos[s] for s in pool]
+    source_profiles = ref.loc[source].to_numpy()
+    target_profiles = ref.loc[target].to_numpy()
     rows = []
 
     for smp in samples:
         n = profile.loc[smp].to_numpy(float)
         c = compo.loc[smp].to_numpy(float)
 
-        original_target = c[target_idx].sum()
+        original_source = float(c[source_idx].sum())
+        original_target = float(c[target_idx].sum())
+        pool_mass = original_source + original_target
         present = original_target > presence_threshold
-        pool_mass = c[pool_idx].sum()
 
         if n.sum() <= 0 or pool_mass <= EPS:
             rows.append({
                 "sample": smp,
                 "present": present,
                 "testable": False,
+                "original_source": original_source,
                 "original_target": original_target,
                 "n_mut": n.sum(),
             })
             continue
 
         fixed = c @ R - c[pool_idx] @ ref.loc[pool].to_numpy()
+        q_original = fixed + c[source_idx] @ source_profiles + c[target_idx] @ target_profiles
 
-        w0 = _fit_pool(
-            n,
-            fixed,
-            ref.loc[source].to_numpy(),
-            pool_mass,
-            init=c[source_idx],
-        )
-        q0 = fixed + w0 @ ref.loc[source].to_numpy()
+        source_weights = np.clip(c[source_idx], 0, None)
+        if source_weights.sum() <= EPS:
+            source_weights = np.full(len(source), 1 / len(source))
+        else:
+            source_weights = source_weights / source_weights.sum()
+        source_shape = source_weights @ source_profiles
 
-        init1 = np.r_[
-            w0 * 0.9,
-            np.full(len(target), pool_mass * 0.1 / len(target)),
-        ]
         if present:
-            init1 = c[pool_idx]
+            final_target_weights = np.zeros(len(target))
+        else:
+            final_target_weights = _fit_target_transfer(
+                n,
+                fixed,
+                source_shape,
+                target_profiles,
+                pool_mass,
+                init=c[target_idx],
+            )
 
-        w1 = _fit_pool(
-            n,
-            fixed,
-            ref.loc[pool].to_numpy(),
-            pool_mass,
-            init=init1,
+        final_target = float(final_target_weights.sum())
+        q_replacement = (
+            fixed
+            + (pool_mass - final_target) * source_shape
+            + final_target_weights @ target_profiles
         )
-        q1 = fixed + w1 @ ref.loc[pool].to_numpy()
 
-        d0 = _multinomial_deviance(n, q0, score_scale)
-        d1 = _multinomial_deviance(n, q1, score_scale)
-        gain = max(0.0, d0 - d1)
+        d_original = _multinomial_deviance(n, q_original, score_scale)
+        d_replacement = _multinomial_deviance(n, q_replacement, score_scale)
+        signed_change = d_replacement - d_original
 
         rows.append({
             "sample": smp,
@@ -1906,20 +1898,108 @@ def replacement_test(df_profile,
             "testable": True,
             "n_mut": n.sum(),
             "known_mass": c.sum(),
-            "original_source": c[source_idx].sum(),
+            "original_source": original_source,
             "original_target": original_target,
-            "optimized_source": w1[:len(source)].sum(),
-            "optimized_target": w1[len(source):].sum(),
-            "x_composition": (
-                original_target if present else w1[len(source):].sum()
-            ),
-            "restricted_deviance": d0,
-            "full_deviance": d1,
-            "signed_deviance_gain": (1 if present else -1) * gain,
-            **{f"optimized_{s}": w1[j] for j, s in enumerate(pool)},
+            "final_target": final_target,
+            "optimized_target": final_target,
+            "x_composition": max(original_target, final_target),
+            "original_deviance": d_original,
+            "replacement_deviance": d_replacement,
+            "signed_deviance_change": signed_change,
+            "signed_deviance_gain": signed_change,
+            **{f"final_{s}": final_target_weights[j] for j, s in enumerate(target)},
         })
 
     return pd.DataFrame(rows).set_index("sample")
+
+
+def replacement_null_calibration(df_profile,
+                                 df_compo,
+                                 df_refseq,
+                                 sig_source,
+                                 sig_target,
+                                 n_null=64,
+                                 random_state=19970717,
+                                 presence_threshold=1e-4,
+                                 score_scale=1e6,
+):
+    """Empirical specificity control using random target sets with matched target dimensionality.
+
+    This is a calibration diagnostic, not a p-value. For samples in which the prespecified target
+    is originally absent, the same source-to-target optimization is repeated with random reference
+    signatures of the same target-set size. The returned percentile asks whether the prespecified
+    target produces a larger fit improvement than those candidate controls.
+    """
+    source, target = _as_list(sig_source), _as_list(sig_target)
+    ref = _normalize_ref(df_refseq)
+    rng = np.random.default_rng(random_state)
+
+    available = [s for s in ref.index if s not in set(source + target)]
+    if len(available) < len(target):
+        raise ValueError("Not enough reference signatures to construct matched null targets")
+
+    true_result = replacement_test(
+        df_profile,
+        df_compo,
+        ref,
+        source,
+        target,
+        presence_threshold=presence_threshold,
+        score_scale=score_scale,
+    )
+
+    null_sets = []
+    seen = set()
+    max_unique = int(math.comb(len(available), len(target))) if len(target) > 1 else len(available)
+    n_draw = min(int(n_null), max_unique)
+    while len(null_sets) < n_draw:
+        draw = tuple(sorted(rng.choice(available, size=len(target), replace=False).tolist()))
+        if draw not in seen:
+            seen.add(draw)
+            null_sets.append(draw)
+
+    null_results = []
+    for j, null_target in enumerate(null_sets):
+        z = replacement_test(
+            df_profile,
+            df_compo,
+            ref,
+            source,
+            list(null_target),
+            presence_threshold=presence_threshold,
+            score_scale=score_scale,
+        )
+        z = z[z["testable"] & ~z["present"]].copy()
+        z["null_id"] = j
+        z["null_target"] = "+".join(null_target)
+        null_results.append(z[["null_id", "null_target", "signed_deviance_gain", "x_composition"]])
+
+    null_long = pd.concat(null_results, names=["sample", "row"]) if null_results else pd.DataFrame()
+    if isinstance(null_long.index, pd.MultiIndex) and null_long.index.nlevels > 1:
+        null_long.index = null_long.index.get_level_values(0)
+
+    rows = []
+    for smp, tr in true_result.iterrows():
+        if not tr.get("testable", False) or tr.get("present", False):
+            continue
+        if len(null_long) == 0 or smp not in null_long.index:
+            continue
+        g = null_long.loc[[smp]] if isinstance(null_long.loc[smp], pd.DataFrame) else null_long.loc[[smp]]
+        null_improvement = -g["signed_deviance_gain"].to_numpy(float)
+        true_improvement = -float(tr["signed_deviance_gain"])
+        rows.append({
+            "sample": smp,
+            "true_target": "+".join(target),
+            "true_improvement": true_improvement,
+            "true_x_composition": float(tr["x_composition"]),
+            "null_n": len(null_improvement),
+            "null_median_improvement": float(np.median(null_improvement)),
+            "null_q95_improvement": float(np.quantile(null_improvement, 0.95)),
+            "specificity_percentile": float(np.mean(null_improvement <= true_improvement)),
+            "improvement_over_null_median": true_improvement - float(np.median(null_improvement)),
+        })
+
+    return true_result, null_long, pd.DataFrame(rows).set_index("sample") if rows else pd.DataFrame()
 
 
 # ============================================================
@@ -1982,248 +2062,6 @@ def _fit_pair_candidate(
     return pair_grid[j], q[j]
 
 
-def test_specificity(
-    df_profile,
-    df_compo,
-    df_refseq,
-    sig_source,
-    sig_target,
-    candidates=None,
-    n_folds=8,
-    presence_threshold=1e-4,
-    recover_present=False,
-    target_equivalents=None,
-    score_scale=1e6,
-    transfer_grid_size=51,
-):
-    """Mutation-channel-held-out predictive specificity test."""
-    source, target = _as_list(sig_source), _as_list(sig_target)
-    target_equivalents = list(
-        dict.fromkeys(_as_list(target_equivalents or target))
-    )
-    ref = _normalize_ref(df_refseq)
-
-    required = source + target + target_equivalents
-    missing = [x for x in required if x not in ref.index]
-    if missing:
-        raise KeyError(f"Missing reference signatures: {missing}")
-
-    if candidates is None:
-        candidates = [
-            x for x in ref.index
-            if x not in source
-            and "_like_" not in x
-            and "_MuSiCal_" not in x
-        ]
-    candidates = list(dict.fromkeys(candidates))
-
-    samples = df_profile.index.intersection(df_compo.index)
-    profile = df_profile.loc[samples].astype(float)
-
-    missing_channels = profile.columns.difference(ref.columns)
-    if len(missing_channels):
-        raise KeyError(
-            f"Reference is missing mutation channels: "
-            f"{missing_channels.tolist()}"
-        )
-
-    ref = ref.reindex(columns=profile.columns)
-    compo = (
-        df_compo.reindex(index=samples, columns=ref.index, fill_value=0)
-        .fillna(0)
-        .astype(float)
-    )
-
-    cand_profiles = ref.loc[candidates].to_numpy()
-    pair_target = len(target) == 2
-    target_label = "+".join(target)
-
-    R = ref.to_numpy()
-    pos = {x: i for i, x in enumerate(ref.index)}
-    source_idx = [pos[x] for x in source]
-    target_idx = [pos[x] for x in target]
-    equiv_idx = [pos[x] for x in target_equivalents]
-
-    fold_id = np.arange(profile.shape[1]) % n_folds
-    grid = np.linspace(0, 1, transfer_grid_size)
-
-    pair_axis = np.linspace(
-        0,
-        1,
-        max(15, transfer_grid_size // 2),
-    )
-    pair_grid = np.array([
-        (a, b)
-        for a in pair_axis
-        for b in pair_axis
-        if a + b <= 1 + 1e-12
-    ])
-
-    rows = []
-
-    for smp in samples:
-        n = profile.loc[smp].to_numpy(float)
-        c = compo.loc[smp].to_numpy(float)
-
-        exact_target_mass = c[target_idx].sum()
-        if not recover_present and exact_target_mass > presence_threshold:
-            continue
-
-        removed = list(dict.fromkeys(
-            source + (target_equivalents if recover_present else [])
-        ))
-        removed_idx = [pos[x] for x in removed]
-        pool_mass = c[removed_idx].sum()
-
-        if pool_mass <= EPS or n.sum() <= 0:
-            continue
-
-        fixed = c @ R - c[removed_idx] @ ref.loc[removed].to_numpy()
-        gain_num = np.zeros(len(candidates))
-        pair_gain_num = 0.0
-
-        for fold in range(n_folds):
-            test_mask = fold_id == fold
-            train_mask = fold_id != fold
-
-            w0 = _fit_pool(
-                n,
-                fixed,
-                ref.loc[source].to_numpy(),
-                pool_mass,
-                mask=train_mask,
-                init=c[source_idx],
-            )
-            source_shape = (
-                w0 @ ref.loc[source].to_numpy() / pool_mass
-            )
-            q0 = np.clip(
-                fixed + pool_mass * source_shape,
-                EPS,
-                None,
-            )
-
-            _, q1 = _fit_all_single_candidates(
-                n,
-                fixed,
-                source_shape,
-                pool_mass,
-                cand_profiles,
-                train_mask,
-                grid,
-            )
-
-            q0_test = q0[test_mask] / q0[test_mask].sum()
-            q1_test = (
-                q1[:, test_mask]
-                / q1[:, test_mask].sum(axis=1, keepdims=True)
-            )
-
-            gain_num += 2 * np.sum(
-                n[None, test_mask]
-                * np.log(q1_test / q0_test[None, :]),
-                axis=1,
-            )
-
-            if pair_target:
-                _, q_pair = _fit_pair_candidate(
-                    n,
-                    fixed,
-                    source_shape,
-                    pool_mass,
-                    ref.loc[target].to_numpy(),
-                    train_mask,
-                    pair_grid,
-                )
-                q_pair_test = q_pair[test_mask] / q_pair[test_mask].sum()
-                pair_gain_num += 2 * np.sum(
-                    n[test_mask] * np.log(q_pair_test / q0_test)
-                )
-
-        w0_all = _fit_pool(
-            n,
-            fixed,
-            ref.loc[source].to_numpy(),
-            pool_mass,
-            init=c[source_idx],
-        )
-        source_shape_all = (
-            w0_all @ ref.loc[source].to_numpy() / pool_mass
-        )
-
-        frac_all, _ = _fit_all_single_candidates(
-            n,
-            fixed,
-            source_shape_all,
-            pool_mass,
-            cand_profiles,
-            np.ones(len(n), bool),
-            grid,
-        )
-        cv_gain = gain_num / n.sum() * score_scale
-
-        for j, candidate in enumerate(candidates):
-            rows.append({
-                "sample": smp,
-                "candidate": candidate,
-                "cv_deviance_gain": cv_gain[j],
-                "optimized_mass": pool_mass * frac_all[j],
-                "original_exact_target": exact_target_mass,
-                "original_target_equivalent": c[equiv_idx].sum(),
-                "pool_mass": pool_mass,
-            })
-
-        if pair_target:
-            frac_pair, _ = _fit_pair_candidate(
-                n,
-                fixed,
-                source_shape_all,
-                pool_mass,
-                ref.loc[target].to_numpy(),
-                np.ones(len(n), bool),
-                pair_grid,
-            )
-            rows.append({
-                "sample": smp,
-                "candidate": target_label,
-                "cv_deviance_gain": (
-                    pair_gain_num / n.sum() * score_scale
-                ),
-                "optimized_mass": pool_mass * frac_pair.sum(),
-                "original_exact_target": exact_target_mass,
-                "original_target_equivalent": c[equiv_idx].sum(),
-                "pool_mass": pool_mass,
-            })
-
-    detail = pd.DataFrame(rows)
-    if detail.empty:
-        return detail, pd.DataFrame()
-
-    detail["rank"] = (
-        detail.groupby("sample")["cv_deviance_gain"]
-        .rank(ascending=False, method="average")
-    )
-    detail["percentile"] = detail.groupby("sample")["rank"].transform(
-        lambda x: 1 - (x - 1) / max(len(x) - 1, 1)
-    )
-
-    summary = detail.groupby("candidate").agg(
-        n=("sample", "size"),
-        median_cv_gain=("cv_deviance_gain", "median"),
-        mean_cv_gain=("cv_deviance_gain", "mean"),
-        positive_fraction=("cv_deviance_gain", lambda x: np.mean(x > 0)),
-        mean_rank=("rank", "mean"),
-        median_rank=("rank", "median"),
-        top1_fraction=("rank", lambda x: np.mean(x <= 1)),
-        top3_fraction=("rank", lambda x: np.mean(x <= 3)),
-        mean_percentile=("percentile", "mean"),
-        median_optimized_mass=("optimized_mass", "median"),
-    ).sort_values(
-        ["mean_rank", "median_cv_gain"],
-        ascending=[True, False],
-    )
-
-    return detail, summary
 
 
 # ============================================================
@@ -2361,22 +2199,13 @@ def residual_cluster_summary(composition, residuals, metadata, cluster_col, tiss
 
 def _savefig(fig, fig_path):
     if fig_path:
-        fig.savefig(
-            fig_path,
-            bbox_inches="tight",
-            pad_inches=0.02,
-        )
+        fig.savefig(fig_path, bbox_inches="tight", pad_inches=0.02,)
 
 
 # ============================================================
 # Necessity plots
 # ============================================================
-def plot_replacement_scatter(
-    results,
-    title,
-    fig_path=None,
-    method_colors=METHOD_COLORS,
-):
+def plot_replacement_scatter(results, title, fig_path=None, method_colors=METHOD_COLORS,):
     frames = (
         {"Result": results}
         if isinstance(results, pd.DataFrame)
@@ -2391,59 +2220,29 @@ def plot_replacement_scatter(
     all_x, all_y = [], []
 
     for method, df in frames.items():
-        z = df[
-            df["testable"].fillna(False)
-        ].dropna(subset=[
-            "x_composition",
-            "signed_deviance_gain",
-        ])
+        z = df[df["testable"].fillna(False)].dropna(subset=["x_composition", "signed_deviance_gain",])
 
         for present, marker in [(True, "o"), (False, "X")]:
             g = z[z["present"].eq(present)]
             if g.empty:
                 continue
 
-            color = (
-                method_colors.get(method, "#7f7f7f")
-                if multiple
-                else ("#bdbdbd" if present else "#3084b7")
-            )
-            label = (
-                method
-                if multiple and present
-                else (
-                    None
-                    if multiple
-                    else (
-                        "Originally present"
-                        if present
-                        else "Originally absent"
-                    )
-                )
-            )
+            color = (method_colors.get(method, "#7f7f7f")
+                     if multiple
+                     else ("#bdbdbd" if present else "#3084b7"))
+            label = (method
+                     if multiple and present
+                     else (None
+                           if multiple
+                           else ("Originally present" if present else "Originally absent")))
 
-            ax.scatter(
-                g["x_composition"],
-                g["signed_deviance_gain"],
-                s=POINT_SIZE,
-                marker=marker,
-                c=color,
-                alpha=0.8,
-                edgecolors="black",
-                linewidths=0.2,
-                label=label,
-                zorder=3,
-            )
+            ax.scatter(g["x_composition"], g["signed_deviance_gain"], s=POINT_SIZE, marker=marker, 
+                       c=color, alpha=0.8, edgecolors="black", linewidths=0.2, label=label, zorder=3,)
 
             all_x.extend(g["x_composition"])
             all_y.extend(g["signed_deviance_gain"])
 
-    ax.axhline(
-        0,
-        color="0.55",
-        ls="--",
-        lw=0.7,
-    )
+    ax.axhline(0, color="0.55", ls="--", lw=0.7,)
 
     xmax = max(all_x) if all_x else 1
     ymin, ymax = (
@@ -2461,12 +2260,7 @@ def plot_replacement_scatter(
     ax.set_xticks(_nice_ticks(0, x_upper))
     ax.set_yticks(_nice_ticks(ymin - pad, ymax + pad))
 
-    ax.ticklabel_format(
-        axis="both",
-        style="sci",
-        scilimits=(-3, 4),
-        useMathText=True,
-    )
+    ax.ticklabel_format(axis="both", style="sci", scilimits=(-3, 4), useMathText=True,)
 
     ax.set_xlabel("Target exposure (original/optimized)")
     ax.set_ylabel("Signed deviance gain / $10^6$")
@@ -2474,77 +2268,18 @@ def plot_replacement_scatter(
     _style_axis(ax)
 
     if ax.get_legend_handles_labels()[0]:
-        ax.legend(
-            frameon=False,
-            fontsize=FS_LEGEND,
-            ncol=2 if multiple else 1,
-            markerscale=0.85,
-            handletextpad=0.25,
-            columnspacing=0.55,
-            borderaxespad=0.2,
-        )
+        ax.legend(frameon=False,
+                  fontsize=FS_LEGEND,
+                  ncol=2 if multiple else 1,
+                  markerscale=0.85,
+                  handletextpad=0.25,
+                  columnspacing=0.55,
+                  borderaxespad=0.2,)
 
     _savefig(fig, fig_path)
     return fig, ax
 
 
-def plot_specificity(
-    summary,
-    target_label,
-    title,
-    fig_path=None,
-    top_n=12,
-):
-    z = (
-        summary.sort_values("median_cv_gain", ascending=False)
-        .head(top_n)
-        .copy()
-    )
-
-    if target_label in summary.index and target_label not in z.index:
-        z = pd.concat([
-            z.iloc[:-1],
-            summary.loc[[target_label]],
-        ])
-
-    z = z.sort_values("median_cv_gain")
-    colors = [
-        "#3084b7" if x == target_label else "#bdbdbd"
-        for x in z.index
-    ]
-
-    fig, ax = plt.subplots(
-        figsize=PANEL_TALL,
-        constrained_layout=True,
-    )
-
-    ax.barh(
-        z.index,
-        z["median_cv_gain"],
-        color=colors,
-        edgecolor="black",
-        linewidth=0.3,
-    )
-    ax.axvline(0, color="0.55", ls="--", lw=0.7,)
-
-    ax.set_xlabel("Median held-out deviance gain / $10^6$")
-    ax.set_title(title)
-
-    span = max(np.nanmax(np.abs(z["median_cv_gain"].to_numpy())), EPS,)
-
-    for y, (_, row) in enumerate(z.iterrows()):
-        value = row["median_cv_gain"]
-        ax.text(value + np.sign(value or 1) * span * 0.02, y,
-                f"rank {row['mean_rank']:.1f}",
-                va="center",
-                ha="left" if value >= 0 else "right",
-                fontsize=FS_TICK,)
-
-    ax.margins(x=0.18)
-    _style_axis(ax)
-    _savefig(fig, fig_path)
-
-    return fig, ax
 
 
 def plot_optimized_vs_sigformer(method_results, df_sigformer, sig_target, title, fig_path=None,):

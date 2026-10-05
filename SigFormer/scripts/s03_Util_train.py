@@ -46,14 +46,6 @@ def str2bool(x: Any) -> bool:
 def current_stamp() -> str:
     return _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-def seed_everything(seed: int) -> None:
-    """Make the run reasonably repeatable."""
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
-    torch.backends.cudnn.benchmark = True
 
 def copy_run_sources(out_scripts: Path, path_log: Optional[str] = None) -> None:
     """Snapshot all files needed to reproduce this training run."""
@@ -85,17 +77,6 @@ def load_pickle(path: Path) -> Any:
 def model_without_parallel(model: nn.Module) -> nn.Module:
     return model.module if isinstance(model, nn.DataParallel) else model
 
-def should_use_data_parallel(flag: Any, device: torch.device) -> Tuple[bool, str]:
-    """Return whether DataParallel should be enabled for the current device."""
-    want_dp = str2bool(flag)
-    n_gpu = torch.cuda.device_count() if torch.cuda.is_available() else 0
-    if not want_dp:
-        return False, f"disabled by --use_data_parallel={flag}; visible_cuda_devices={n_gpu}"
-    if device.type != "cuda":
-        return False, f"device={device}; DataParallel requires cuda"
-    if n_gpu <= 1:
-        return False, f"visible_cuda_devices={n_gpu}; single-GPU run skips DataParallel"
-    return True, f"requested=True; visible_cuda_devices={n_gpu}"
 
 def model_parameter_summary(model: nn.Module) -> pd.DataFrame:
     """Count trainable/non-trainable parameters and approximate size."""
@@ -232,8 +213,8 @@ class CurriculumConfig:
     lr_base: float = 4e-4
     lr_warm_ep: int = 5
     lr_cool_ep: int = 150
-    lmda_compo: float = 3.0
-    lmda_recon: float = 1.0
+    lmda_compo: float = 1.0
+    lmda_recon: float = 0.20
     lmda_ood: float = 0.20
     ood_clean_ep: int = 40
     ood_ramp_end_ep: int = 180
@@ -264,8 +245,8 @@ class curriculum:
         lr_base: float = 4e-4,
         lr_warm_ep: int = 5,
         lr_cool_ep: int = 150,
-        lmda_compo: float = 3.0,
-        lmda_recon: float = 1.0,
+        lmda_compo: float = 1.0,
+        lmda_recon: float = 0.20,
         lmda_ood: float = 0.20,
         ood_clean_ep: int = 40,
         ood_ramp_end_ep: int = 180,
@@ -365,296 +346,33 @@ def locate_default_cosmic() -> Path:
     raise FileNotFoundError("No bundled COSMIC_v*_SBS_GRCh38.txt reference was found.")
 
 def parse_cosmic_paths(args: argparse.Namespace) -> List[Path]:
-    """Parse --cosmic_paths/--cosmic_path with optional 'all' bundled mode."""
-    raw = str(getattr(args, "cosmic_paths", "") or "").strip()
-    if raw.lower() == "all":
-        return sorted(RESOURCE_DIR.glob("COSMIC_v*.txt"), reverse=True)
-    if raw:
-        return [Path(x.strip()) for x in raw.split(",") if x.strip()]
-    if str(getattr(args, "cosmic_path", "") or "").strip():
-        return [Path(args.cosmic_path)]
+    """Resolve the fundamental reference file(s), keeping v8.x CLI aliases.
+
+    ``--reference_path(s)`` is the preferred v8.3 spelling.  The historical
+    ``--cosmic_path(s)`` names remain fully supported so existing run scripts
+    continue to work unchanged.
+    """
+    for plural, singular in [("reference_paths", "reference_path"), ("cosmic_paths", "cosmic_path")]:
+        raw = str(getattr(args, plural, "") or "").strip()
+        if raw.lower() == "all" and plural == "cosmic_paths":
+            return sorted(RESOURCE_DIR.glob("COSMIC_v*.txt"), reverse=True)
+        if raw:
+            paths = [Path(x.strip()).expanduser() for x in raw.split(",") if x.strip()]
+            return [x.resolve() for x in paths] if plural == "reference_paths" else paths
+        one = str(getattr(args, singular, "") or "").strip()
+        if one:
+            path = Path(one).expanduser()
+            return [path.resolve()] if singular == "reference_path" else [path]
     return [locate_default_cosmic()]
 
-def build_cosmic_bank_from_paths(paths: Sequence[Path], path_log: str) -> Tuple[pd.DataFrame, pd.DataFrame]:
-    """Read one/many COSMIC matrices and keep unique signature names."""
-    frames: List[pd.DataFrame] = []
-    source_rows: List[Dict[str, str]] = []
-    seen: set[str] = set()
-    for p in paths:
-        p = Path(p)
-        if not p.is_absolute():
-            p = RESOURCE_DIR / p
-        print_log(f"reading COSMIC source: {p}", path_log, print_time=True)
-        df = data_v9.standardize_refsig(data_v9.get_COSMIC(path=str(p)))
-        keep = [idx for idx in df.index if str(idx) not in seen]
-        skipped = df.shape[0] - len(keep)
-        if skipped:
-            print_log(f"  skipped duplicate COSMIC signatures from {p.name}: {skipped}", path_log, print_time=True)
-        if keep:
-            frames.append(df.loc[keep])
-            for idx in keep:
-                seen.add(str(idx))
-                source_rows.append({"signature": str(idx), "cosmic_source_file": p.name})
-    if not frames:
-        raise RuntimeError("No COSMIC signatures were loaded after duplicate removal.")
-    R_cosmic = data_v9.standardize_refsig(pd.concat(frames, axis=0))
-    M_cosmic = data_v9.summarize_refsig(R_cosmic)
-    M_cosmic["ref_type"] = "COSMIC"
-    M_cosmic["ref_role"] = "cosmic"
-    M_cosmic["is_cosmic"] = True
-    M_cosmic["is_mock"] = False
-    M_cosmic["is_seen_denovo"] = False
-    M_cosmic["is_leaveout_denovo"] = False
-    src = pd.DataFrame(source_rows).drop_duplicates("signature").set_index("signature")
-    M_cosmic = M_cosmic.join(src, how="left")
-    return R_cosmic, M_cosmic
 
-def perturb_reference_basis(
-    R: pd.DataFrame,
-    rng: np.random.Generator,
-    concentration: float = 50000.0,
-    mix: float = 0.020,
-    M_ref: Optional[pd.DataFrame] = None,
-    mix_denovo: Optional[float] = None,
-) -> pd.DataFrame:
-    """Perturb only the sampled reference pool rather than the full reference bank."""
-    mix_cosmic = float(mix)
-    mix_denovo_val = mix_cosmic if mix_denovo is None else float(mix_denovo)
-    if max(mix_cosmic, mix_denovo_val) <= 0:
-        return R.copy()
-    arr = data_v9.normalize_rows(R.to_numpy(dtype=float), axis=1)
-    out = np.empty_like(arr)
-    if M_ref is not None and M_ref.shape[0] == R.shape[0]:
-        M_use = M_ref.reindex(R.index)
-        denovo_mask = np.zeros(R.shape[0], dtype=bool)
-        for col in ["is_mock", "is_seen_denovo", "is_leaveout_denovo"]:
-            if col in M_use.columns:
-                denovo_mask |= M_use[col].fillna(False).astype(bool).to_numpy()
-        mix_vec = np.where(denovo_mask, mix_denovo_val, mix_cosmic)
-    else:
-        mix_vec = np.full(R.shape[0], mix_cosmic, dtype=float)
-    for i in range(arr.shape[0]):
-        row_mix = float(mix_vec[i])
-        if row_mix <= 0:
-            out[i] = arr[i]
-            continue
-        alpha = np.maximum(arr[i] * float(concentration), 1e-8)
-        noisy = rng.dirichlet(alpha)
-        out[i] = data_v9.normalize_vec((1.0 - row_mix) * arr[i] + row_mix * noisy)
-    return pd.DataFrame(out, index=R.index.copy(), columns=R.columns.copy())
 
-def build_ref_bank(args: argparse.Namespace, out_dir: Path, path_log: str, timer: Optional[StepTimer] = None) -> Tuple[pd.DataFrame, pd.DataFrame]:
-    """Read COSMIC, build train-seen mock de novo, and reserve leaveout de novo."""
-    cosmic_paths = parse_cosmic_paths(args)
-    with (timer.block("s05_Train.py", "build_ref_bank", "read_cosmic") if timer else contextlib.nullcontext()):
-        R_cosmic, M_cosmic = build_cosmic_bank_from_paths(cosmic_paths, path_log)
 
-    n_seen = int(args.n_mock)
-    n_leaveout = int(args.n_mock_leaveout)
-    n_total_mock = max(0, n_seen + n_leaveout)
-    frames = [R_cosmic]
-    metas = [M_cosmic]
-    if n_total_mock > 0:
-        print_log(f"building mock de novo signatures: seen={n_seen}, leaveout={n_leaveout}", path_log, print_time=True)
-        with (timer.block("s02_Data.py", "build_mock_denovo_signatures", "build_mock_bank", n_total_mock=n_total_mock) if timer else contextlib.nullcontext()):
-            R_mock, M_mock = data_v9.build_mock_denovo_signatures(
-                R_cosmic,
-                n_mock=n_total_mock,
-                random_state=int(args.seed) + 17,
-                verbose=False,
-                max_trials=int(args.mock_max_trials),
-                combo_bank_size=int(args.mock_combo_bank_size),
-                cosine_max=float(args.mock_cosine_max),
-                combo_cosine_max=float(args.mock_combo_cosine_max),
-            )
-        roles = ["seen_denovo"] * n_seen + ["leaveout_denovo"] * n_leaveout
-        M_mock = M_mock.copy()
-        M_mock["ref_type"] = ["mock_denovo_seen" if r == "seen_denovo" else "mock_denovo_leaveout" for r in roles]
-        M_mock["ref_role"] = roles
-        M_mock["is_cosmic"] = False
-        M_mock["is_mock"] = True
-        M_mock["is_seen_denovo"] = [r == "seen_denovo" for r in roles]
-        M_mock["is_leaveout_denovo"] = [r == "leaveout_denovo" for r in roles]
-        M_mock["cosmic_source_file"] = "mock_generated"
-        frames.append(R_mock)
-        metas.append(M_mock)
-    R = data_v9.standardize_refsig(pd.concat(frames, axis=0))
-    M = pd.concat(metas, axis=0).reindex(R.index).copy()
-    M["ref_index"] = np.arange(R.shape[0])
-    save_pickle({"R_grand": R, "M_grand": M, "cosmic_paths": [str(p) for p in cosmic_paths]}, out_dir / "ref_bank.pkl")
-    R.to_csv(out_dir / "ref_bank__R_grand.tsv", sep="\t")
-    M.to_csv(out_dir / "ref_bank__M_grand.tsv", sep="\t")
-    print_log(
-        f"ref bank ready: n_ref={R.shape[0]}, cosmic={int(M['is_cosmic'].sum())}, "
-        f"seen_denovo={int(M['is_seen_denovo'].sum())}, leaveout_denovo={int(M['is_leaveout_denovo'].sum())}",
-        path_log,
-        print_time=True,
-    )
-    return R, M
 
-def training_ref_bank(R_grand: pd.DataFrame, M_grand: pd.DataFrame) -> Tuple[pd.DataFrame, pd.DataFrame]:
-    """Remove leaveout de novo from training; keep COSMIC + train-seen de novo."""
-    keep = ~M_grand.get("is_leaveout_denovo", pd.Series(False, index=M_grand.index)).astype(bool)
-    return R_grand.loc[keep].copy(), M_grand.loc[keep].copy()
 
-def select_batch_refpool_v9(
-    R_grand: pd.DataFrame,
-    M_grand: pd.DataFrame,
-    rng: np.random.Generator,
-    n_cosmic: int = 65,
-    n_seen_denovo: int = 65,
-    include_leaveout: bool = False,
-    forced_role: str = "",
-) -> Tuple[pd.DataFrame, pd.DataFrame, Optional[int], str]:
-    """Batch pool sampler with optional forced OOD source role."""
-    M = M_grand.copy()
-    for col in ["is_cosmic", "is_seen_denovo", "is_leaveout_denovo"]:
-        if col not in M.columns:
-            M[col] = False
-    forced_name: Optional[str] = None
-    forced_role = str(forced_role or "").strip()
-    if forced_role in {"cosmic", "seen_denovo", "leaveout_denovo"}:
-        role_col = {"cosmic": "is_cosmic", "seen_denovo": "is_seen_denovo", "leaveout_denovo": "is_leaveout_denovo"}[forced_role]
-        candidates = M.index[M[role_col].astype(bool)].to_numpy()
-        if len(candidates) > 0:
-            forced_name = str(rng.choice(candidates))
-    cosmic = M.index[M["is_cosmic"].astype(bool)].to_numpy()
-    seen = M.index[M["is_seen_denovo"].astype(bool)].to_numpy()
-    leave = M.index[M["is_leaveout_denovo"].astype(bool)].to_numpy()
-    take_cos = list(rng.choice(cosmic, size=min(n_cosmic, len(cosmic)), replace=False)) if len(cosmic) else []
-    take_seen = list(rng.choice(seen, size=min(n_seen_denovo, len(seen)), replace=False)) if len(seen) else []
-    take_leave: List[str] = []
-    if include_leaveout or forced_role == "leaveout_denovo":
-        if forced_name and forced_role == "leaveout_denovo":
-            take_leave = [forced_name]
-        elif len(leave):
-            take_leave = [str(rng.choice(leave))]
-    names = list(dict.fromkeys([str(x) for x in take_cos + take_seen + take_leave]))
-    if forced_name is not None and forced_name not in names:
-        # Replace a same-role random member when possible; otherwise append.
-        names.append(forced_name)
-    rng.shuffle(names)
-    R = data_v9.standardize_refsig(R_grand.loc[names])
-    M_batch = M_grand.reindex(names).copy()
-    M_batch["batch_ref_index"] = np.arange(len(names))
-    forced_idx = names.index(forced_name) if forced_name in names else None
-    actual_role = forced_role if forced_idx is not None else "none"
-    return R, M_batch, forced_idx, actual_role
 
-def choose_train_ood_source(rng: np.random.Generator, pc_ood: float, p_cosmic: float = 0.50) -> str:
-    """Training OOD source: none, COSMIC leave-out, or train-seen mock de novo."""
-    if rng.random() >= float(pc_ood):
-        return "none"
-    return "cosmic" if rng.random() < float(p_cosmic) else "seen_denovo"
 
-def forced_idx_from_batch_role(M_batch: pd.DataFrame, role: str, rng: np.random.Generator) -> Optional[int]:
-    """Pick one batch-local reference index from an OOD source role."""
-    role = str(role or "")
-    col = {"cosmic": "is_cosmic", "seen_denovo": "is_seen_denovo", "leaveout_denovo": "is_leaveout_denovo"}.get(role)
-    if col is None or col not in M_batch.columns:
-        return None
-    names = M_batch.index[M_batch[col].astype(bool)].to_numpy()
-    if len(names) == 0:
-        return None
-    name = str(rng.choice(names))
-    return int(list(M_batch.index).index(name))
 
-def generate_single_batch_v9(
-    R_grand: pd.DataFrame,
-    M_grand: pd.DataFrame,
-    config: Dict[str, Any],
-    random_state: int,
-    batch_id: str,
-    ood_source_mode: str = "train_mixed",
-    basis_perturb: bool = False,
-    basis_perturb_conc: float = 50000.0,
-    basis_perturb_mix: float = 0.020,
-    basis_perturb_mix_denovo: Optional[float] = None,
-    timer: Optional[StepTimer] = None,
-    epoch: Optional[int] = None,
-    batch_num: Optional[int] = None,
-) -> Dict[str, Any]:
-    """Generate one batch after sampling a compact reference pool.
-
-    Basis perturbation is applied only to the sampled batch reference pool,
-    which preserves the data-generation logic while avoiding unnecessary work
-    on references that cannot appear in the batch.
-    """
-    rng = np.random.default_rng(random_state)
-    cfg = {**data_v9.DEFAULT_CONFIG_SINGLE, **({} if config is None else config)}
-    cfg["pcOOD"] = 0.0  # OOD is controlled explicitly through force_ood_idx.
-    include_leaveout = str(ood_source_mode) == "leaveout_denovo"
-    with (timer.block("s05_Train.py", "select_batch_refpool_v9", "select_refpool", epoch=epoch, batch=batch_num, mode=ood_source_mode) if timer else contextlib.nullcontext()):
-        R, M, _, _ = select_batch_refpool_v9(
-            R_grand,
-            M_grand,
-            rng=rng,
-            n_cosmic=int(config.get("n_cosmic_per_batch", 65)),
-            n_seen_denovo=int(config.get("n_seen_denovo_per_batch", 65)),
-            include_leaveout=include_leaveout,
-            forced_role="leaveout_denovo" if include_leaveout else "",
-        )
-    if basis_perturb:
-        with (timer.block("s05_Train.py", "perturb_reference_basis", "perturb_sampled_refpool", epoch=epoch, batch=batch_num, mode=ood_source_mode, n_ref=R.shape[0]) if timer else contextlib.nullcontext()):
-            R = perturb_reference_basis(
-                R,
-                rng=rng,
-                concentration=float(basis_perturb_conc),
-                mix=float(basis_perturb_mix),
-                M_ref=M,
-                mix_denovo=basis_perturb_mix_denovo,
-            )
-    rows = []
-    with (timer.block("s02_Data.py", "finalize_sample_row", "generate_samples", epoch=epoch, batch=batch_num, mode=ood_source_mode, n_ref=R.shape[0], n_samples=int(cfg["BSize"])) if timer else contextlib.nullcontext()):
-        for i in range(int(cfg["BSize"])):
-            if ood_source_mode == "train_mixed":
-                src = choose_train_ood_source(rng, float(config.get("pcOOD", 0.0)), p_cosmic=float(config.get("pcOOD_cosmic_fraction", 0.50)))
-            else:
-                src = str(ood_source_mode)
-            forced_idx = forced_idx_from_batch_role(M, src, rng)
-            actual_src = src if forced_idx is not None else "none"
-            n_active = data_v9.sample_int_from_weighted_ranges(cfg["ACTVE"], rng, default_hi=R.shape[0])
-            n_active = max(1, min(int(n_active), R.shape[0]))
-            if forced_idx is not None:
-                n_extra = max(0, n_active - 1)
-                extra = data_v9.sample_active_indices(R.shape[0], n_extra, rng, exclude=[forced_idx]) if n_extra > 0 else np.array([], dtype=int)
-                active_idx = np.unique(np.append(extra, forced_idx)).astype(int)
-                force = [forced_idx]
-            else:
-                active_idx = data_v9.sample_active_indices(R.shape[0], n_active, rng)
-                force = []
-            cohort_meta = {"ood_source_label": actual_src, "ood_design_source": src}
-            row = data_v9.finalize_sample_row(f"S{i:06d}", R, cfg, rng, active_idx, cohort_meta=cohort_meta, force_ood_idx=force)
-            rows.append(row)
-    with (timer.block("s02_Data.py", "assemble_batch", "assemble_dataframes", epoch=epoch, batch=batch_num, mode=ood_source_mode, n_ref=R.shape[0], n_samples=int(cfg["BSize"])) if timer else contextlib.nullcontext()):
-        return data_v9.assemble_batch(rows, R, M, batch_kind=f"single_{ood_source_mode}", batch_id=batch_id)
-
-def batch_from_curriculum(
-    R_grand: pd.DataFrame,
-    M_grand: pd.DataFrame,
-    cur_cfg: Dict[str, Any],
-    seed: int,
-    batch_id: str,
-    timer: Optional[StepTimer] = None,
-    epoch: Optional[int] = None,
-    batch_num: Optional[int] = None,
-) -> Dict[str, Any]:
-    """Generate one curriculum batch without perturbing the full reference bank."""
-    return generate_single_batch_v9(
-        R_grand,
-        M_grand,
-        config=cur_cfg["data_config"],
-        random_state=seed + 1009,
-        batch_id=batch_id,
-        ood_source_mode="train_mixed",
-        basis_perturb=bool(cur_cfg.get("perturb_basis", False)),
-        basis_perturb_conc=float(cur_cfg.get("basis_perturb_conc", 50000.0)),
-        basis_perturb_mix=float(cur_cfg.get("basis_perturb_mix", 0.020)),
-        basis_perturb_mix_denovo=cur_cfg.get("basis_perturb_mix_denovo", None),
-        timer=timer,
-        epoch=epoch,
-        batch_num=batch_num,
-    )
 
 def eval_configs(eval_bch_size: int, quick: bool = False, ood_min_compo: float = 0.05) -> List[Dict[str, Any]]:
     """Return depth × noise × OOD-source fixed evaluation configs."""
@@ -681,71 +399,6 @@ def eval_configs(eval_bch_size: int, quick: bool = False, ood_min_compo: float =
                 cfgs.append({"depth": d, "noise": n, "ood_source": src, "config": cfg})
     return cfgs
 
-def build_eval_data(
-    R_grand: pd.DataFrame,
-    M_grand: pd.DataFrame,
-    out_eval_data: Path,
-    args: argparse.Namespace,
-    path_log: str,
-    timer: Optional[StepTimer] = None,
-) -> List[Dict[str, Any]]:
-    """Build fixed evaluation batches and export pkl/tsv for later reuse."""
-    ensure_dir(out_eval_data)
-    manifest_path = out_eval_data / "eval_manifest.tsv"
-    if manifest_path.exists() and not args.rebuild_eval:
-        manifest = pd.read_csv(manifest_path, sep="\t")
-        paths = manifest.to_dict("records")
-        print_log(f"eval data manifest loaded: {len(paths)} batches", path_log, print_time=True)
-        return paths
-
-    cfgs = eval_configs(eval_bch_size=int(args.eval_bch_size or args.bch_size), quick=bool(args.eval_quick), ood_min_compo=float(args.ood_min_compo))
-    for _rec in cfgs:
-        _rec["config"]["n_cosmic_per_batch"] = int(args.n_cosmic_per_batch)
-        _rec["config"]["n_seen_denovo_per_batch"] = int(args.n_seen_denovo_per_batch)
-    total = len(cfgs) * int(args.eval_n_bch)
-    print_log(f"building eval data: {len(cfgs)} source/depth/noise combos × {args.eval_n_bch} batches", path_log, print_time=True)
-    meter = ProgressMeter(total=total, label="build eval", path_log=path_log, every=max(1, total // 12))
-    records = []
-    k = 0
-    for combo in cfgs:
-        combo_dir = out_eval_data / (
-            f"src_{combo['ood_source']}__depth_{combo['depth'].replace('-', '_')}__noise_{combo['noise'].replace('.', 'p').replace('-', '_')}"
-        )
-        ensure_dir(combo_dir)
-        for j in range(int(args.eval_n_bch)):
-            seed = int(args.seed) + 200000 + k
-            with (timer.block("s05_Train.py", "build_eval_data", "generate_eval_batch", mode=str(combo["ood_source"]), batch=k) if timer else contextlib.nullcontext()):
-                batch = generate_single_batch_v9(
-                    R_grand,
-                    M_grand,
-                    config=combo["config"],
-                    random_state=seed + 919,
-                    batch_id=f"eval_{k:05d}",
-                    ood_source_mode=combo["ood_source"],
-                    basis_perturb=bool(args.eval_perturb_basis),
-                    basis_perturb_conc=float(args.basis_perturb_conc),
-                    basis_perturb_mix=float(args.basis_perturb_mix),
-                    basis_perturb_mix_denovo=args.basis_perturb_mix_denovo,
-                    timer=timer,
-                    batch_num=k,
-                )
-            with (timer.block("s02_Data.py", "export_batch", "write_eval_batch", mode=str(combo["ood_source"]), batch=k) if timer else contextlib.nullcontext()):
-                written = data_v9.export_batch(batch, str(combo_dir), prefix=f"eval_{k:05d}", formats=("pkl", "tsv"), sigprofiler=True)
-            records.append({
-                "depth": combo["depth"],
-                "noise": combo["noise"],
-                "ood_source": combo["ood_source"],
-                "batch_id": f"eval_{k:05d}",
-                "pkl": written["pkl"],
-                "sigprofiler": written.get("sigprofiler", ""),
-            })
-            k += 1
-            meter.update(k)
-    manifest = pd.DataFrame(records)
-    manifest.to_csv(manifest_path, sep="\t", index=False)
-    meter.update(total, force=True)
-    print_log(f"eval manifest saved: {manifest_path}", path_log, print_time=True)
-    return records
 
 
 def ensure_dir(path: Union[str, Path]) -> Path:

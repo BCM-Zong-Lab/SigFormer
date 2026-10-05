@@ -62,30 +62,24 @@ DEFAULT_CONFIG_SINGLE = {
 # 1. Small numeric utilities
 # =========================================================
 
-def normalize_rows(arr: np.ndarray, axis: int = 1, eps: float = 1e-12) -> np.ndarray:
-    """Normalize rows or columns to sum to 1."""
+def normalize_arr(arr: np.ndarray, axis: int | None = None, eps: float = 1e-12,) -> np.ndarray:
+    """Normalize an array to sum=1 along the specified axis."""
     arr = np.asarray(arr, dtype=float)
     s = arr.sum(axis=axis, keepdims=True)
-    s = np.where(s < eps, eps, s)
-    return arr / s
+    s = np.maximum(s, eps)
 
-def normalize_vec(v: np.ndarray, eps: float = 1e-12) -> np.ndarray:
-    """Normalize one vector to sum to 1."""
-    v = np.asarray(v, dtype=float)
-    v = np.clip(v, 0.0, None)
-    s = float(v.sum())
-    return v / max(s, eps)
+    return arr / s
 
 def shannon_entropy(p: np.ndarray, eps: float = 1e-12) -> float:
     """Natural-log Shannon entropy of a probability vector."""
-    p = normalize_vec(p, eps=eps)
+    p = normalize_arr(p, eps=eps)
     p = np.clip(p, eps, 1.0)
     return float(-np.sum(p * np.log(p)))
 
 
 def gini_coef(p: np.ndarray, eps: float = 1e-12) -> float:
     """Gini coefficient for a non-negative vector."""
-    p = normalize_vec(p, eps=eps)
+    p = normalize_arr(p, eps=eps)
     ps = np.sort(p)
     n = ps.size
     idx = np.arange(1, n + 1)
@@ -147,14 +141,26 @@ def sample_int_from_weighted_ranges(mapping: Dict[Any, float], rng: np.random.Ge
 # =========================================================
 
 def get_COSMIC(genome: str = "GRCh38", version: str = "v3.4", path: Optional[str] = None) -> pd.DataFrame:
-    """Read COSMIC SBS signatures and return rows=signatures, cols=VEC_sub_ctx."""
-    
+    """Read a fundamental SBS96 reference and return rows=signatures, cols=VEC_sub_ctx.
+
+    Backward compatible with the standard COSMIC text layout (96 contexts x
+    signatures) and also accepts SigFormer's internal layout (signatures x the
+    96 ``VEC_sub_ctx`` columns).  The latter makes a COSMIC + user de-novo
+    reference usable directly for training/fine-tuning without a conversion
+    script.
+    """
     if path is None:
         resource_dir = Path(__file__).resolve().parents[1] / "resource"
         path = resource_dir / f"COSMIC_{version}_SBS_{genome}.txt"
-    df_refsig = pd.read_csv(Path(path).expanduser(), sep="\t", index_col=0).T
+    raw = pd.read_csv(Path(path).expanduser(), sep="\t", index_col=0)
+    if set(VEC_sub_ctx).issubset(raw.columns):
+        return standardize_refsig(raw.loc[:, VEC_sub_ctx])
+    df_refsig = raw.T
     df_refsig = df_refsig.loc[~df_refsig.index.isna(), :]
-    df_refsig.columns = [f"{i[2]}>{i[4]},{i[0]}-{i[6]}" for i in df_refsig.columns]
+    try:
+        df_refsig.columns = [f"{i[2]}>{i[4]},{i[0]}-{i[6]}" for i in df_refsig.columns]
+    except Exception as exc:
+        raise ValueError(f"Unrecognized SBS96 reference layout: {path}") from exc
     return df_refsig.loc[:, VEC_sub_ctx].copy()
 
 
@@ -165,7 +171,7 @@ def standardize_refsig(df_refsig: pd.DataFrame, columns: Sequence[str] = VEC_sub
         raise ValueError(f"df_refsig is missing {len(missing)} SBS96 columns; first missing={missing[:5]}")
     df = df_refsig.loc[:, list(columns)].copy().astype(float)
     df[df < 0] = 0.0
-    df.loc[:, :] = normalize_rows(df.values, axis=1)
+    df.loc[:, :] = normalize_arr(df.values, axis=1)
     return df
 
 
@@ -181,7 +187,7 @@ def build_context_meta() -> pd.DataFrame:
 
 def summarize_refsig(df_refsig: pd.DataFrame, sparsity_threshold: float = 1e-6) -> pd.DataFrame:
     """Compute entropy, gini, sparsity, peak count, and cosine-neighbor summary per signature."""
-    arr = normalize_rows(df_refsig.values, axis=1)
+    arr = normalize_arr(df_refsig.values, axis=1)
     cos = cosine_matrix(arr)
     n = arr.shape[0]
     meta = pd.DataFrame(index=df_refsig.index)
@@ -204,13 +210,13 @@ def summarize_refsig(df_refsig: pd.DataFrame, sparsity_threshold: float = 1e-6) 
 def sample_cosmic_combo_bank(cosmic_arr: np.ndarray, n_combo: int = 2048, rng: Optional[np.random.Generator] = None) -> np.ndarray:
     """Approximate the COSMIC convex-combination space by random mixtures."""
     rng = np.random.default_rng() if rng is None else rng
-    cosmic_arr = normalize_rows(cosmic_arr, axis=1)
+    cosmic_arr = normalize_arr(cosmic_arr, axis=1)
     bank = np.zeros((n_combo, cosmic_arr.shape[1]), dtype=float)
     for i in range(n_combo):
         k = int(rng.integers(2, min(8, cosmic_arr.shape[0]) + 1))
         idx = rng.choice(cosmic_arr.shape[0], size=k, replace=False)
         w = rng.dirichlet(np.full(k, rng.choice([0.1, 1.0, 10.0])))
-        bank[i] = normalize_vec(w @ cosmic_arr[idx])
+        bank[i] = normalize_arr(w @ cosmic_arr[idx])
     return bank
 
 
@@ -229,11 +235,11 @@ def make_mock_candidate(cosmic_arr: np.ndarray, bounds: Dict[str, Tuple[float, f
 
     if mode == "shuffle_template":
         base = template[rng.permutation(n_ctx)] + rng.uniform(1e-5, 1e-3, size=n_ctx)
-        alpha = normalize_vec(base) * float(rng.uniform(60, 450))
+        alpha = normalize_arr(base) * float(rng.uniform(60, 450))
         cand = rng.dirichlet(np.maximum(alpha, 1e-7))
     elif mode == "hybrid":
         donor = cosmic_arr[int(rng.integers(0, cosmic_arr.shape[0]))]
-        base = normalize_vec(0.45 * template[rng.permutation(n_ctx)] + 0.55 * donor[rng.permutation(n_ctx)])
+        base = normalize_arr(0.45 * template[rng.permutation(n_ctx)] + 0.55 * donor[rng.permutation(n_ctx)])
         cand = rng.dirichlet(np.maximum(base * float(rng.uniform(40, 300)), 1e-7))
     else:
         cand = rng.dirichlet(np.full(n_ctx, float(rng.uniform(0.04, 0.40))))
@@ -241,7 +247,7 @@ def make_mock_candidate(cosmic_arr: np.ndarray, bounds: Dict[str, Tuple[float, f
     n_zero = int(rng.integers(min_zero, max(min_zero + 1, min(42, n_ctx // 2)) + 1))
     zero_idx = rng.choice(n_ctx, size=n_zero, replace=False)
     cand[zero_idx] = 0.0
-    cand = normalize_vec(cand)
+    cand = normalize_arr(cand)
 
     if np.sum(cand > 0.03) < min_peak:
         nonzero = np.where(cand > 0)[0]
@@ -250,7 +256,7 @@ def make_mock_candidate(cosmic_arr: np.ndarray, bounds: Dict[str, Tuple[float, f
         cand *= 1.0 - add_mass
         cand[peak_idx] += add_mass / len(peak_idx)
         cand[zero_idx] = 0.0
-        cand = normalize_vec(cand)
+        cand = normalize_arr(cand)
 
     return cand
 
@@ -259,7 +265,7 @@ def mock_candidate_passes(cand: np.ndarray, ref_arr: np.ndarray, mock_arr: Optio
                           bounds: Dict[str, Tuple[float, float]], cosine_max: float = 0.8,
                           combo_cosine_max: float = 0.88) -> Tuple[bool, Dict[str, float]]:
     """Check mock constraints and return diagnostics."""
-    cand = normalize_vec(cand)
+    cand = normalize_arr(cand)
     stats = {
         "entropy": shannon_entropy(cand), "gini": gini_coef(cand), "sparsity": float(np.mean(cand <= 1e-6)),
         "max_prob": float(np.max(cand)), "n_zero": int(np.sum(cand == 0)), "n_gt_0p03": int(np.sum(cand > 0.03)),
@@ -420,10 +426,10 @@ def sample_composition_with_pruning(active_idx: Sequence[int], alpha: float, dep
                 donor = np.array([i for i in range(len(comp)) if i != force_pos])
                 comp[donor] *= max(0.0, 1.0 - force_min) / max(float(comp[donor].sum()), 1e-12)
                 comp[force_pos] = force_min
-            return np.asarray(active, dtype=int), normalize_vec(comp), pruned
+            return np.asarray(active, dtype=int), normalize_arr(comp), pruned
         candidates = [x for x in active if force_ref is None or x != int(force_ref)]
         if len(candidates) == 0:
-            return np.asarray(active, dtype=int), normalize_vec(comp), pruned
+            return np.asarray(active, dtype=int), normalize_arr(comp), pruned
         active.remove(int(rng.choice(candidates)))
         pruned += 1
     raise RuntimeError("all active references were pruned; check depth/active/composition config")
@@ -432,8 +438,8 @@ def sample_composition_with_pruning(active_idx: Sequence[int], alpha: float, dep
 def profile_from_composition(R_refsigpool: pd.DataFrame, active_idx: Sequence[int], comp: np.ndarray) -> np.ndarray:
     """Clean SBS96 mixture profile from active signatures and composition."""
     sig = R_refsigpool.values[np.asarray(active_idx, dtype=int)]
-    sig = normalize_rows(sig, axis=1)
-    return normalize_vec(np.asarray(comp, dtype=float) @ sig)
+    sig = normalize_arr(sig, axis=1)
+    return normalize_arr(np.asarray(comp, dtype=float) @ sig)
 
 
 def perturb_profile(profile: np.ndarray, config: Dict[str, Any], rng: np.random.Generator,
@@ -442,7 +448,7 @@ def perturb_profile(profile: np.ndarray, config: Dict[str, Any], rng: np.random.
     band_key = weighted_choice(config["NOISE"], rng)
     conc = float(config["NOISE"][band_key])
     lo, hi = parse_range_key(str(band_key).replace("0.", "")) if False else tuple(map(float, str(band_key).split("-")))
-    profile = normalize_vec(profile)
+    profile = normalize_arr(profile)
     best_high, best_any = None, None
     for _ in range(max_trials):
         p = rng.dirichlet(np.maximum(profile * conc, 1e-8))
@@ -561,22 +567,161 @@ def assemble_batch(rows: List[Dict[str, Any]], R: pd.DataFrame, M_ref: pd.DataFr
     return out
 
 
+
+# =========================================================
+# 4b. v8.0 training-regression generator
+# =========================================================
+
+def generate_train_eval_batch_v80(R_grand: pd.DataFrame, M_grand: pd.DataFrame,
+                                  config: Dict[str, Any], random_state: int, batch_id: str,
+                                  ood_source_mode: str = "train_mixed",
+                                  basis_perturb: bool = False,
+                                  basis_perturb_conc: float = 50000.0,
+                                  basis_perturb_mix: float = 0.020,
+                                  basis_perturb_mix_denovo: Optional[float] = None) -> Dict[str, Any]:
+    """Generate a training/eval batch with the historical v8.0 RNG order.
+
+    This small compatibility path is used by ``s05_Train --smoke`` so the smoke
+    test remains a true backward-regression test. Normal v8.2 training keeps the
+    cleaned generator below and its independent RNG streams.
+    """
+    rng = np.random.default_rng(int(random_state))
+    cfg = {**DEFAULT_CONFIG_SINGLE, **({} if config is None else config)}
+    cfg["pcOOD"] = 0.0  # v8.0 controlled OOD explicitly through force_ood_idx
+
+    M = M_grand.copy()
+    for col in ["is_cosmic", "is_seen_denovo", "is_leaveout_denovo"]:
+        if col not in M.columns:
+            M[col] = False
+    include_leaveout = str(ood_source_mode) == "leaveout_denovo"
+    forced_role = "leaveout_denovo" if include_leaveout else ""
+    forced_name = None
+    if forced_role:
+        candidates = M.index[M["is_leaveout_denovo"].astype(bool)].to_numpy()
+        if len(candidates): forced_name = str(rng.choice(candidates))
+
+    cosmic = M.index[M["is_cosmic"].astype(bool)].to_numpy()
+    seen = M.index[M["is_seen_denovo"].astype(bool)].to_numpy()
+    leave = M.index[M["is_leaveout_denovo"].astype(bool)].to_numpy()
+    n_cos = int(config.get("n_cosmic_per_batch", 65)); n_seen = int(config.get("n_seen_denovo_per_batch", 65))
+    take_cos = list(rng.choice(cosmic, size=min(n_cos, len(cosmic)), replace=False)) if len(cosmic) else []
+    take_seen = list(rng.choice(seen, size=min(n_seen, len(seen)), replace=False)) if len(seen) else []
+    take_leave = []
+    if include_leaveout:
+        take_leave = [forced_name] if forced_name else ([str(rng.choice(leave))] if len(leave) else [])
+    names = list(dict.fromkeys([str(x) for x in take_cos + take_seen + take_leave]))
+    if forced_name is not None and forced_name not in names: names.append(forced_name)
+    rng.shuffle(names)
+    R = standardize_refsig(R_grand.loc[names])
+    M_batch = M_grand.reindex(names).copy(); M_batch["batch_ref_index"] = np.arange(len(names))
+
+    if basis_perturb:
+        arr = R.to_numpy(dtype=float); out = arr.copy()
+        mix_cos = float(basis_perturb_mix)
+        mix_den = mix_cos if basis_perturb_mix_denovo is None else float(basis_perturb_mix_denovo)
+        denovo_mask = np.zeros(len(M_batch), dtype=bool)
+        for col in ["is_mock", "is_seen_denovo", "is_leaveout_denovo"]:
+            if col in M_batch.columns: denovo_mask |= M_batch[col].fillna(False).astype(bool).to_numpy()
+        mix_vec = np.where(denovo_mask, mix_den, mix_cos)
+        for j in range(arr.shape[0]):
+            mix = float(mix_vec[j])
+            if mix <= 0: continue
+            noisy = rng.dirichlet(np.maximum(arr[j] * float(basis_perturb_conc), 1e-8))
+            out[j] = normalize_arr((1.0 - mix) * arr[j] + mix * noisy)
+        R = pd.DataFrame(out, index=R.index.copy(), columns=R.columns.copy())
+
+    def pick_role(role: str) -> Optional[int]:
+        col = {"cosmic":"is_cosmic", "seen_denovo":"is_seen_denovo", "leaveout_denovo":"is_leaveout_denovo"}.get(role)
+        if col is None or col not in M_batch.columns: return None
+        vals = M_batch.index[M_batch[col].astype(bool)].to_numpy()
+        if len(vals) == 0: return None
+        return int(list(M_batch.index).index(str(rng.choice(vals))))
+
+    rows = []
+    for i in range(int(cfg["BSize"])):
+        if ood_source_mode == "train_mixed":
+            pc = float(config.get("pcOOD", 0.0))
+            if rng.random() >= pc: src = "none"
+            else: src = "cosmic" if rng.random() < float(config.get("pcOOD_cosmic_fraction", 0.50)) else "seen_denovo"
+        else:
+            src = str(ood_source_mode)
+        forced_idx = pick_role(src)
+        actual_src = src if forced_idx is not None else "none"
+        n_active = sample_int_from_weighted_ranges(cfg["ACTVE"], rng, default_hi=R.shape[0])
+        n_active = max(1, min(int(n_active), R.shape[0]))
+        if forced_idx is not None:
+            n_extra = max(0, n_active - 1)
+            extra = sample_active_indices(R.shape[0], n_extra, rng, exclude=[forced_idx]) if n_extra > 0 else np.array([], dtype=int)
+            active_idx = np.unique(np.append(extra, forced_idx)).astype(int); force = [forced_idx]
+        else:
+            active_idx = sample_active_indices(R.shape[0], n_active, rng); force = []
+        rows.append(finalize_sample_row(f"S{i:06d}", R, cfg, rng, active_idx,
+                                        cohort_meta={"ood_source_label":actual_src, "ood_design_source":src},
+                                        force_ood_idx=force))
+    return assemble_batch(rows, R, M_batch, batch_kind=f"single_{ood_source_mode}", batch_id=batch_id)
+
 # =========================================================
 # 5. Single-sample batch generation
 # =========================================================
 
 def generate_single_batch(R_grand: pd.DataFrame, M_grand: Optional[pd.DataFrame] = None, config: Optional[Dict[str, Any]] = None,
                           random_state: Optional[int] = None, batch_id: str = "single_batch") -> Dict[str, Any]:
-    """Generate a batch of independent single samples."""
+    """Generate one batch from the configured reference pool.
+
+    Optional config keys used by training/evaluation are handled here so callers
+    do not need a second data generator: ``n_cosmic_per_batch``,
+    ``n_seen_denovo_per_batch``, ``force_ood_role`` and basis perturbation keys.
+    """
     rng = np.random.default_rng(random_state)
     cfg = {**DEFAULT_CONFIG_SINGLE, **({} if config is None else config)}
-    R, M = downsample_batch_refpool(R_grand, M_grand, n_cosmic=cfg["REF_size"]["COSMIC"], n_mock=cfg["REF_size"]["MOCK"], rng=rng)
+    n_cos = int(cfg.get("n_cosmic_per_batch", cfg["REF_size"]["COSMIC"]))
+    n_mok = int(cfg.get("n_seen_denovo_per_batch", cfg["REF_size"]["MOCK"]))
+    R, M = downsample_batch_refpool(R_grand, M_grand, n_cosmic=n_cos, n_mock=n_mok, rng=rng)
+
+    # Evaluation may require one explicitly represented reference role.  This is
+    # selection only; all sample generation below still uses the same primitives.
+    role = str(cfg.get("force_ood_role", "") or "").strip()
+    role_col = {"cosmic": "is_cosmic", "seen_denovo": "is_seen_denovo",
+                "leaveout_denovo": "is_leaveout_denovo"}.get(role)
+    forced_name = None
+    if role_col and M_grand is not None and role_col in M_grand.columns:
+        candidates = M_grand.index[M_grand[role_col].fillna(False).astype(bool)].to_numpy()
+        if len(candidates):
+            forced_name = str(rng.choice(candidates))
+            if forced_name not in R.index:
+                R = pd.concat([R.iloc[:-1], standardize_refsig(R_grand.loc[[forced_name]])])
+                M = pd.concat([M.iloc[:-1], M_grand.loc[[forced_name]]]).reindex(R.index)
+                M["batch_ref_index"] = np.arange(len(M))
+
+    if bool(cfg.get("perturb_basis", False)):
+        arr = normalize_arr(R.to_numpy(float), axis=1)
+        conc = float(cfg.get("basis_perturb_conc", 50000.0))
+        mix_cos = float(cfg.get("basis_perturb_mix", 0.02))
+        mix_den = cfg.get("basis_perturb_mix_denovo", None)
+        mix_den = mix_cos if mix_den is None else float(mix_den)
+        denovo = M.get("is_mock", pd.Series(False, index=M.index)).fillna(False).astype(bool).to_numpy()
+        for j in range(arr.shape[0]):
+            mix = mix_den if denovo[j] else mix_cos
+            if mix > 0:
+                noisy = rng.dirichlet(np.maximum(arr[j] * conc, 1e-8))
+                arr[j] = normalize_arr((1.0 - mix) * arr[j] + mix * noisy)
+        R = pd.DataFrame(arr, index=R.index.copy(), columns=R.columns.copy())
+
     rows = []
+    forced_idx = None if forced_name is None else int(R.index.get_loc(forced_name))
     for i in range(int(cfg["BSize"])):
         n_active = sample_int_from_weighted_ranges(cfg["ACTVE"], rng, default_hi=R.shape[0])
-        n_active = min(n_active, R.shape[0])
-        active_idx = sample_active_indices(R.shape[0], n_active, rng)
-        row = finalize_sample_row(f"S{i:06d}", R, cfg, rng, active_idx)
+        n_active = max(1, min(int(n_active), R.shape[0]))
+        force = []
+        if forced_idx is not None and float(cfg.get("pcOOD", 0.0)) > 0 and rng.random() < float(cfg.get("pcOOD", 0.0)):
+            extra = sample_active_indices(R.shape[0], max(0, n_active - 1), rng, exclude=[forced_idx])
+            active_idx = np.unique(np.append(extra, forced_idx)).astype(int)
+            force = [forced_idx]
+        else:
+            active_idx = sample_active_indices(R.shape[0], n_active, rng)
+        row = finalize_sample_row(f"S{i:06d}", R, cfg, rng, active_idx,
+                                  cohort_meta={"ood_design_source": role or "mixed"},
+                                  force_ood_idx=force if force else None)
         rows.append(row)
     return assemble_batch(rows, R, M, batch_kind="single", batch_id=batch_id)
 

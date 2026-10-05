@@ -85,7 +85,7 @@ class CLASS_wrapper_SigFormer:
         self.ckpt = torch.load(self.PATH_model, map_location="cpu") if self.PATH_model else {}
         self.args = self.ckpt.get("args", {}) if isinstance(self.ckpt, dict) else {}
         self.simplex = self.args.get("simplex", simplex)
-        self.epoch = int(self.PATH_model.stem.rsplit("_", 1)[-1]) if self.PATH_model else None
+        self.epoch = 0
         self.cfg = dict(
             n_chann=96,
             d_model=int(self.args.get("model_d_model", 96)),
@@ -105,6 +105,8 @@ class CLASS_wrapper_SigFormer:
         state = {k.replace("module.", "", 1): v for k, v in state.items() if torch.is_tensor(v)}
         if state:
             self.model.load_state_dict(state, strict=strict)
+        self.epoch = self.ckpt.get("epoch", epoch) if isinstance(self.ckpt, dict) else epoch
+        self.epoch = int(self.epoch) if self.epoch is not None else None
         self.model.eval()
         self.refine = bool(refine)
         self.refinement_kwargs = dict(refinement_kwargs or {})
@@ -113,7 +115,8 @@ class CLASS_wrapper_SigFormer:
         self._raw_cache_input = None
         self._raw_cache = None
         print({"pretrained": bool(state), "ckpt": str(self.PATH_model) if self.PATH_model else None,
-               "epoch": self.epoch, "simplex": self.simplex, "d_model": self.cfg["d_model"],
+               ### "epoch": self.epoch, 
+               "simplex": self.simplex, "d_model": self.cfg["d_model"],
                "n_heads": self.cfg["n_heads"],
                "layers": (self.cfg["n_L_smp"], self.cfg["n_L_ref"], self.cfg["n_L_smp_ref"])})
 
@@ -161,6 +164,7 @@ class CLASS_wrapper_SigProfilerAssignment:
     """Callable wrapper around ``SigProfilerAssignment.Analyzer.cosmic_fit``."""
 
     def __init__(self, PATH_tmp=None, hg_ver="GRCh38", cos_ver=3.4, **kwargs):
+        self._auto_PATH_tmp = PATH_tmp is None
         self.PATH_tmp = Path(PATH_tmp or f"./tmp_sigprofiler_assignment/SPA_{uuid.uuid4().hex[:12]}")
         self.hg_ver = hg_ver
         self.cos_ver = cos_ver
@@ -172,6 +176,11 @@ class CLASS_wrapper_SigProfilerAssignment:
         mut, ctx = str(x).split(",")
         lnt, rnt = ctx.split("-")
         return f"{lnt}[{mut}]{rnt}"
+
+    @staticmethod
+    def _safe_sample_index(n_samples):
+        width = max(5, len(str(max(n_samples - 1, 0))))
+        return pd.Index([f"smp_{i:0{width}d}" for i in range(n_samples)])
 
     def _run_one(self, df_smp, df_ref, out_dir):
 
@@ -204,8 +213,13 @@ class CLASS_wrapper_SigProfilerAssignment:
         df_smp = df_3nt_raw.loc[:, self.SPA_3nt].copy()
         df_ref = df_ref_sig.loc[:, self.SPA_3nt].copy()
         df_refmask = ensure_ref_mask(df_refmask, df_smp.index, df_ref.index)
+        original_index = df_smp.index.copy()
+        safe_index = self._safe_sample_index(len(df_smp))
+        df_smp.index = safe_index
+        df_refmask.index = safe_index
         self.PATH_tmp.mkdir(parents=True, exist_ok=True)
         run_dir = Path(tempfile.mkdtemp(prefix="SPA_run_", dir=self.PATH_tmp))
+        success = False
         try:
             df_compo = pd.DataFrame(0.0, index=df_smp.index, columns=df_ref.index)
             groups = df_refmask.groupby(list(df_refmask.columns), sort=False).groups
@@ -217,10 +231,14 @@ class CLASS_wrapper_SigProfilerAssignment:
                 df_i = self._run_one(df_smp.loc[idx_smp], df_ref.loc[idx_ref], run_dir / f"group_{i:04d}")
                 df_compo.loc[idx_smp, idx_ref] = df_i.reindex(idx_smp, columns=idx_ref, fill_value=0.0)
             df_compo = SgF_util.sum_scale(df_compo, axis=1)
+            df_compo.index = original_index
+            success = True
             return df_compo, reconstruct_from_compo(df_compo, df_ref)
         finally:
-            if not keep_tmp:
+            if success and not keep_tmp:
                 shutil.rmtree(run_dir, ignore_errors=True)
+                if self._auto_PATH_tmp:
+                    shutil.rmtree(self.PATH_tmp, ignore_errors=True)
 
 
 def _hash_inputs(*dfs: pd.DataFrame) -> str:
@@ -437,6 +455,7 @@ class CLASS_wrapper_RBase:
 
     def __init__(self, conda_env: Optional[str] = R_env, work_dir: Optional[str] = None, fail_soft: bool = False):
         self.conda_env = conda_env or os.environ.get("CONDA_DEFAULT_ENV")
+        self._auto_work_dir = work_dir is None
         self.work_dir = Path(work_dir or f"./tmp_{self.method_name}_{uuid.uuid4().hex[:10]}")
         self.fail_soft = fail_soft
         self.input_dir = self.work_dir / "input"
@@ -445,6 +464,11 @@ class CLASS_wrapper_RBase:
 
     def script_body(self) -> str:
         raise NotImplementedError
+
+    @staticmethod
+    def _safe_sample_index(n_samples):
+        width = max(5, len(str(max(n_samples - 1, 0))))
+        return pd.Index([f"smp_{i:0{width}d}" for i in range(n_samples)])
 
     def _write_input(self, df_3nt_raw, df_ref_sig, df_refmask):
         self.input_dir.mkdir(parents=True, exist_ok=True)
@@ -466,11 +490,16 @@ class CLASS_wrapper_RBase:
 
     def __call__(self, df_3nt_raw, df_ref_sig, df_refmask=None):
         df_refmask = ensure_ref_mask(df_refmask, df_3nt_raw.index, df_ref_sig.index)
+        safe_index = self._safe_sample_index(len(df_3nt_raw))
+        df_3nt_safe = df_3nt_raw.copy()
+        df_refmask_safe = df_refmask.copy()
+        df_3nt_safe.index = safe_index
+        df_refmask_safe.index = safe_index
         run_hash = _hash_inputs(df_3nt_raw, df_ref_sig, df_refmask.astype(int))[:12]
         self.work_dir.mkdir(parents=True, exist_ok=True)
         self.input_dir = self.work_dir / f"input_{run_hash}"
         self.output_dir = self.work_dir / f"output_{run_hash}"
-        script_path = self._write_input(df_3nt_raw, df_ref_sig, df_refmask)
+        script_path = self._write_input(df_3nt_safe, df_ref_sig, df_refmask_safe)
 
         if not self.conda_env:
             raise RuntimeError("R_env=None requires CONDA_DEFAULT_ENV to be set, or pass conda_env explicitly")
@@ -514,9 +543,11 @@ class CLASS_wrapper_RBase:
         pred_path = self.output_dir / f"{output_name}__pred_compo.tsv"
         ood_path = self.output_dir / f"{output_name}__ood_mass.tsv"
         status_path = self.output_dir / f"{output_name}__status.tsv"
+        had_sample_failure = False
         if status_path.exists():
             status = pd.read_csv(status_path, sep="\t")
             status_values = status.get("status", pd.Series(dtype=str)).astype(str)
+            had_sample_failure = bool(status_values.eq("failed").any())
             success_states = {"ok", "unexplained"}
             n_success = int(status_values.isin(success_states).sum())
             if n_success == 0:
@@ -536,16 +567,20 @@ class CLASS_wrapper_RBase:
                 raise RuntimeError(msg)
             warnings.warn(msg)
             return self._blank_result(df_3nt_raw, df_ref_sig)
-        compo = pd.read_csv(pred_path, sep="\t", index_col=0).reindex(index=df_3nt_raw.index, columns=df_ref_sig.index, fill_value=0.0)
+        compo = pd.read_csv(pred_path, sep="\t", index_col=0).reindex(index=safe_index, columns=df_ref_sig.index, fill_value=0.0)
         compo = compo.replace([np.inf, -np.inf], np.nan).fillna(0.0).clip(lower=0.0)
-        ood = pd.read_csv(ood_path, sep="\t", index_col=0).reindex(index=df_3nt_raw.index, columns=["OOD"], fill_value=0.0)
+        compo.index = df_3nt_raw.index.copy()
+        ood = pd.read_csv(ood_path, sep="\t", index_col=0).reindex(index=safe_index, columns=["OOD"], fill_value=0.0)
         ood = ood.replace([np.inf, -np.inf], np.nan).fillna(0.0).clip(lower=0.0)
+        ood.index = df_3nt_raw.index.copy()
         if not self.keep_ood:
             compo = SgF_util.sum_scale(compo, axis=1)
             ood.loc[:, "OOD"] = 0.0
         recon = reconstruct_from_compo(compo, df_ref_sig)
         runtime = pd.DataFrame([{"method": self.display_name, "n_samples": df_3nt_raw.shape[0], "seconds": time.perf_counter() - t0}])
         runtime.to_csv(self.output_dir / f"{self.method_name}__python_wall_runtime.tsv", sep="\t", index=False)
+        if self._auto_work_dir and not had_sample_failure:
+            shutil.rmtree(self.work_dir, ignore_errors=True)
         return compo, recon, ood
 
 
