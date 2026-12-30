@@ -22,17 +22,12 @@ X_profl_data    : rows = samples, cols = SBS96, model input; counts or ratios pe
 The module intentionally has no CLI section. Import it and call its functions.
 """
 
-import os, json, math, pickle, warnings
-from dataclasses import dataclass
+import json, math, pickle
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
-
-import torch
-from torch.utils.data import Dataset
-
 
 # =========================================================
 # 0. SBS96 signature coordinate system
@@ -422,7 +417,6 @@ def sample_composition_with_pruning(active_idx: Sequence[int], alpha: float, dep
         if ok or len(active) == 1:
             comp = np.maximum(comp, 0.0)
             if force_pos is not None and comp[force_pos] < force_min and len(comp) > 1:
-                deficit = force_min - comp[force_pos]
                 donor = np.array([i for i in range(len(comp)) if i != force_pos])
                 comp[donor] *= max(0.0, 1.0 - force_min) / max(float(comp[donor].sum()), 1e-12)
                 comp[force_pos] = force_min

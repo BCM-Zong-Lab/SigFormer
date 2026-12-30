@@ -8,87 +8,39 @@ folder layout, deterministic reading. Method wrappers live in ``s06_wrapper``.
 
 from __future__ import annotations
 
-import copy
+import re, copy, json, math, time, pickle
+import hashlib, warnings
 import datetime as _dt
-import hashlib
-import inspect
-import json
-import math
-import os
-import pickle
-import random
-import re
-import time
-import warnings
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
+from typing    import Dict, List
+from pathlib   import Path
 from itertools import combinations
-from pathlib import Path
+from tqdm.auto import tqdm
 
 import numpy as np
 import pandas as pd
-from pandas.api.types import CategoricalDtype
 import matplotlib.pyplot as plt
 import matplotlib.patches as patches
-import matplotlib.ticker as mticker
-from matplotlib.colors import to_hex, to_rgb
 from matplotlib.lines import Line2D
-from matplotlib.ticker import FuncFormatter
-from scipy.cluster.hierarchy import linkage, leaves_list, optimal_leaf_ordering
-from scipy.optimize import minimize
-from scipy.sparse import csr_matrix, eye, save_npz
-from scipy.spatial.distance import cdist, pdist, squareform
-from scipy.stats import spearmanr
-from sklearn.metrics import adjusted_rand_score, normalized_mutual_info_score, silhouette_score
-from sklearn.metrics.pairwise import cosine_similarity
-from sklearn.neighbors import NearestNeighbors
-
-try:
-    from tqdm.auto import tqdm
-except Exception:  # tqdm is optional; existing workflows remain unchanged without it.
-    tqdm = None
 
 
-from . import s02_Data as data_v9
-from . import s04_Util_apply as SgF_util
-from .s06_wrapper import (
-    R_env,
-    CLASS_wrapper_MuSiCal,
-    CLASS_wrapper_SigFormer,
-    CLASS_wrapper_SigProfilerAssignment,
-    CLASS_wrapper_sigfit,
-    CLASS_wrapper_SigLASSO,
-    CLASS_wrapper_sig_tool_lib,
-)
-
-ensure_dir = SgF_util.ensure_dir
+from . import s02_Data as s02_data
+from . import s04_Util_apply as s04_util
+from . import s06_wrapper as s06_wrap
 
 
 # ============================================================================
 # Benchmark configuration and deterministic path helpers
 # ============================================================================
 
-METHOD_ORDER = ["SgF_raw", "SgF", "Mus", "SPA", "sft", "sLS", "stl"]
-METHOD_LABELS = {
-    "SgF_raw": "SigFormer raw",
-    "SgF": "SigFormer",
-    "Mus": "MuSiCal",
-    "SPA": "SigProfilerAssignment",
-    "sft": "sigfit",
-    "sLS": "sigLASSO",
-    "stl": "signature.tools.lib",
-}
-METHOD_COLORS = {
-    "SigFormer raw": "#9ecae1",
-    "SigFormer": "#6da6ce",
-    "MuSiCal": "#ffac62",
-    "SigProfilerAssignment": "#e47273",
-    "sigfit": "#b4918a",
-    "sigLASSO": "#eda6d7",
-    "signature.tools.lib": "#d3d46f",
-}
+
+
+
+def method_file(key):
+    return s04_util.filename(s04_util.METHOD_LABELS.get(key, key))
+
 OOD_PRED_METHODS = ["SgF_raw", "SgF", "sLS", "stl"]
-INTEGER_INPUT_METHODS = {"SPA", "sft", "sLS", "stl"}
+
 BENCHMARK_MODES = ["no_ood", "random", "cosmic_titration", "ood_titration"]
 MODE_ALIASES = {"denovo_titration": "ood_titration", "no_OOC": "no_ood", "random_OOC": "random", "titration_COSMIC": "cosmic_titration", "titration_OOC": "ood_titration"}
 
@@ -102,14 +54,9 @@ def normalize_mode(mode: str) -> str:
     mode = str(mode)
     return MODE_ALIASES.get(mode, mode)
 
-
 def stable_seed(base_seed=0, *parts) -> int:
     txt = "|".join([str(base_seed)] + [str(x) for x in parts])
     return int(hashlib.md5(txt.encode("utf-8")).hexdigest()[:8], 16) % (2**31 - 1)
-
-
-_sample_seed = stable_seed
-
 
 def parse_ref_size(text_or_dict) -> Dict[str, int]:
     if isinstance(text_or_dict, dict):
@@ -123,51 +70,24 @@ def parse_ref_size(text_or_dict) -> Dict[str, int]:
                 out[k.strip().upper()] = int(v)
     return out
 
-
 def parse_steps(text_or_steps) -> List[float]:
     if isinstance(text_or_steps, (list, tuple, np.ndarray)):
         return [float(x) for x in text_or_steps]
     return [float(x) for x in str(text_or_steps).replace(" ", "").split(",") if x != ""]
 
-
-def parse_signatures(text) -> List[str]:
-    if text is None:
-        return ["auto"]
-    text = str(text).strip()
-    if text in {"", "auto", "all_cosmic"}:
-        return [text or "auto"]
-    return [x for x in text.replace(";", ",").replace(" ", ",").split(",") if x]
-
-
 def cosmic_version_label(cosmic_version="v3.4") -> str:
     s = str(cosmic_version)
     return s if s.startswith("v") else f"v{s}"
 
-
-def benchmark_root(date_tag=None, cosmic_version="v3.4", base_dir=".") -> Path:
-    day = date_tag or _dt.datetime.now().strftime("%Y%m%d")
-    return Path(base_dir) / f"benchmark_{day}_COSMIC_{cosmic_version_label(cosmic_version)}"
-
-
 def condition_slug(noise_bin, depth_bin, active_bin, compo_bin) -> str:
     return f"condition_noise-{noise_bin}_depth-{depth_bin}_active-{active_bin}_compo-{compo_bin}"
-
-
-def condition_path(root, mode, noise_bin, depth_bin, active_bin, compo_bin, signature=None) -> Path:
-    mode = normalize_mode(mode)
-    active = active_bin if mode in {"no_ood", "random"} else "NA"
-    path = Path(root) / f"mode_{mode}" / condition_slug(noise_bin, depth_bin, active, compo_bin)
-    if mode == "cosmic_titration" and signature not in {None, "", "auto", "all_cosmic"}:
-        path = path / str(signature)
-    return path
-
 
 def MAKE_config_batch(mode="no_ood", BSize=64, depth_bin="401-7000", noise_bin="0.90-0.95", compo_bin=1.0,
                       active_bin="1-3", REF_size=None, pcNOM=0.30, random_ood_frac=0.30,
                       random_ood_max_compo=0.60, titer_steps=None, titer_std=0.05, titer_nsmps=10,
                       **kwargs):
     mode = normalize_mode(mode)
-    cfg = copy.deepcopy(data_v9.DEFAULT_CONFIG_SINGLE)
+    cfg = copy.deepcopy(s02_data.DEFAULT_CONFIG_SINGLE)
     cfg.update(dict(mode=mode, BSize=int(BSize), pcNOM=float(pcNOM), pcOOD=0.0,
                     random_ood_frac=float(random_ood_frac), random_ood_max_compo=float(random_ood_max_compo),
                     titer_std=float(titer_std), titer_nsmps=int(titer_nsmps)))
@@ -175,7 +95,7 @@ def MAKE_config_batch(mode="no_ood", BSize=64, depth_bin="401-7000", noise_bin="
     cfg["DEPTH"] = {str(depth_bin): 1}
     cfg["ACTVE"] = {str(active_bin): 1}
     cfg["COMPO"] = {float(compo_bin): 1}
-    default_noise = data_v9.DEFAULT_CONFIG_SINGLE.get("NOISE", {})
+    default_noise = s02_data.DEFAULT_CONFIG_SINGLE.get("NOISE", {})
     cfg["NOISE"] = {str(noise_bin): float(default_noise.get(str(noise_bin), kwargs.get("noise_alpha", 500.0)))}
     cfg["titer_steps"] = parse_steps(titer_steps if titer_steps is not None else [0, 0.05, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5, 0.6])
     cfg["ood_min_compo"] = float(kwargs.get("ood_min_compo", 0.03))
@@ -187,11 +107,9 @@ def MAKE_config_batch(mode="no_ood", BSize=64, depth_bin="401-7000", noise_bin="
     cfg["cosmic_version"] = kwargs.get("cosmic_version", "v3.4")
     return cfg
 
-
 # ============================================================================
 # Reference-bank construction and benchmark data generation
 # ============================================================================
-
 
 def load_or_build_bank(cosmic_path=None, cosmic_version="v3.4", n_mock=1000, random_state=2026,
                        cache_path=None, verbose=True, **mock_kwargs):
@@ -203,23 +121,19 @@ def load_or_build_bank(cosmic_path=None, cosmic_version="v3.4", n_mock=1000, ran
         log_msg(f"Loaded bank: n_ref={bank.shape[0]}, n_context={bank.shape[1]}", verbose)
         return bank, M_bank
     log_msg(f"Building reference bank: COSMIC={cosmic_version_label(cosmic_version)}, n_mock={int(n_mock)}, seed={random_state}", verbose)
-    df_COSMIC = data_v9.get_COSMIC(version=cosmic_version_label(cosmic_version), path=cosmic_path)
-    bank, M_bank = data_v9.build_grand_ref_pool(df_COSMIC, n_mock=int(n_mock), random_state=random_state,
+    df_COSMIC = s02_data.get_COSMIC(version=cosmic_version_label(cosmic_version), path=cosmic_path)
+    bank, M_bank = s02_data.build_grand_ref_pool(df_COSMIC, n_mock=int(n_mock), random_state=random_state,
                                                 verbose=verbose, **mock_kwargs)
     log_msg(f"Built bank: n_ref={bank.shape[0]}, n_context={bank.shape[1]}", verbose)
     if cache is not None:
-        ensure_dir(cache.parent)
+        s04_util.ensure_dir(cache.parent)
         with open(cache, "wb") as f:
             pickle.dump((bank, M_bank), f)
         log_msg(f"Saved reference bank cache: {cache}", verbose)
     return bank, M_bank
 
-
 def downsample_pool(bank, M_bank, cfg, rng):
-    return data_v9.downsample_batch_refpool(bank, M_bank, rng=rng,
-                                            n_cosmic=int(cfg["REF_size"].get("COSMIC", 0)),
-                                            n_mock=int(cfg["REF_size"].get("MOCK", 0)))
-
+    return s02_data.downsample_batch_refpool(bank, M_bank, rng=rng, n_cosmic=int(cfg["REF_size"].get("COSMIC", 0)), n_mock=int(cfg["REF_size"].get("MOCK", 0)))
 
 def force_signature_into_pool(pool, M_pool, bank, M_bank, signature, rng):
     if signature is None or signature in set(pool.index):
@@ -239,16 +153,15 @@ def force_signature_into_pool(pool, M_pool, bank, M_bank, signature, rng):
 def in_band_ratio(batch) -> float:
     return float(batch["M_sampl_meta"]["noise_status"].astype(str).eq("in_band").mean())
 
-
 def generate_single_mode_batch(bank, M_bank, cfg, mode, rng, batch_id):
     best_batch = None
     best_ratio = -1.0
     local = copy.deepcopy(cfg)
     local["pcOOD"] = 0.0
     for trial in range(int(cfg.get("noise_qc_max_trials", 20))):
-        pool, M_pool = downsample_pool(bank, M_bank, local, rng)
+        pool, M_pool = s02_data.downsample_batch_refpool(bank, M_bank, rng=rng,n_cosmic=int(local["REF_size"].get("COSMIC", 0)),n_mock=int(local["REF_size"].get("MOCK", 0)))
         seed = int(rng.integers(1, 2**31 - 1))
-        batch = data_v9.generate_single_batch(pool, M_pool, config=local, random_state=seed, batch_id=batch_id)
+        batch = s02_data.generate_single_batch(pool, M_pool, config=local, random_state=seed, batch_id=batch_id)
         batch["Y_prior_mask"] = pd.DataFrame(True, index=batch["Y_prior_mask"].index, columns=batch["Y_prior_mask"].columns)
         batch["Y_compo_mask"] = pd.DataFrame(True, index=batch["Y_compo_mask"].index, columns=batch["Y_compo_mask"].columns)
         batch["Y__OOD__mask"] = pd.DataFrame(False, index=batch["Y__OOD__mask"].index, columns=batch["Y__OOD__mask"].columns)
@@ -315,24 +228,24 @@ def sample_background_composition(n_bg, bg_mass, alpha, min_frac, rng):
 def make_titration_row(sid, pool, cfg, mode, titer_signature, step, rng, rep):
     ood_idx = int(pool.index.get_loc(titer_signature))
     target = 0.0 if float(step) <= 0 else float(np.clip(rng.normal(float(step), float(cfg.get("titer_std", 0.05))), 0.0, 1.0))
-    bg_lo, bg_hi = data_v9.parse_range_key(cfg.get("titration_bg_active", "1-10"))
+    bg_lo, bg_hi = s02_data.parse_range_key(cfg.get("titration_bg_active", "1-10"))
     n_bg = 0 if target >= 0.999 else int(rng.integers(bg_lo, bg_hi + 1))
     n_bg = min(n_bg, max(0, pool.shape[0] - 1))
-    bg_idx = data_v9.sample_active_indices(pool.shape[0], n_bg, rng, exclude=[ood_idx]) if n_bg > 0 else np.array([], dtype=int)
-    depth, depth_band = data_v9.sample_depth(cfg, max(1, n_bg + int(target > 0)), rng)
-    alpha = float(data_v9.weighted_choice(cfg["COMPO"], rng))
+    bg_idx = s02_data.sample_active_indices(pool.shape[0], n_bg, rng, exclude=[ood_idx]) if n_bg > 0 else np.array([], dtype=int)
+    depth, depth_band = s02_data.sample_depth(cfg, max(1, n_bg + int(target > 0)), rng)
+    alpha = float(s02_data.weighted_choice(cfg["COMPO"], rng))
     bg_mass = max(0.0, 1.0 - target)
     bg_comp = sample_background_composition(n_bg, bg_mass, alpha, cfg.get("ood_min_compo", 0.03), rng)
     active_idx = np.r_[([ood_idx] if target > 0 else []), bg_idx].astype(int)
     comp = np.r_[([target] if target > 0 else []), bg_comp].astype(float)
     if active_idx.size == 0:
-        bg_idx = data_v9.sample_active_indices(pool.shape[0], 1, rng, exclude=[ood_idx])
+        bg_idx = s02_data.sample_active_indices(pool.shape[0], 1, rng, exclude=[ood_idx])
         active_idx = bg_idx.astype(int)
         comp = np.array([1.0], dtype=float)
-    comp = data_v9.normalize_arr(comp)
-    x_true = data_v9.profile_from_composition(pool, active_idx, comp)
-    x_noisy, noise_band, noise_alpha, noise_status, noise_cosine = data_v9.perturb_profile(x_true, cfg, rng)
-    depth, depth_band = data_v9.sample_depth(cfg, len(active_idx), rng)
+    comp = s02_data.normalize_arr(comp)
+    x_true = s02_data.profile_from_composition(pool, active_idx, comp)
+    x_noisy, noise_band, noise_alpha, noise_status, noise_cosine = s02_data.perturb_profile(x_true, cfg, rng)
+    depth, depth_band = s02_data.sample_depth(cfg, len(active_idx), rng)
     counts = rng.multinomial(depth, x_noisy)
     x_data = counts / max(int(counts.sum()), 1) if rng.random() < float(cfg.get("pcNOM", 0.0)) else counts.astype(float)
     y = np.zeros(pool.shape[0], dtype=float)
@@ -354,22 +267,22 @@ def make_titration_row(sid, pool, cfg, mode, titer_signature, step, rng, rep):
                       "noise_cosine": noise_cosine, "normalized_input": bool(np.isclose(x_data.sum(), 1.0)),
                       "prior_target_size": int(pool.shape[0]), "prior_actual_size": int(y_prior.sum()),
                       "n_ood": int(y_ood.sum()), "active_refs": json.dumps(active_refs),
-                      "ood_refs": json.dumps(ood_refs), "profile_entropy": data_v9.shannon_entropy(x_true),
-                      "profile_gini": data_v9.gini_coef(x_true), "input_total": float(x_data.sum())},
+                      "ood_refs": json.dumps(ood_refs), "profile_entropy": s02_data.shannon_entropy(x_true),
+                      "profile_gini": s02_data.gini_coef(x_true), "input_total": float(x_data.sum())},
             "y_compo": y, "y_count": y * depth, "y_active": y > 0, "y_prior": y_prior,
             "y_ood": y_ood, "y_mask": y_mask, "x_true": x_true, "x_noisy": x_noisy,
             "x_count": counts, "x_data": x_data}
 
 
 def generate_titration_batch(bank, M_bank, cfg, mode, rng, batch_id):
-    pool, M_pool = downsample_pool(bank, M_bank, cfg, rng)
+    pool, M_pool = s02_data.downsample_batch_refpool(bank, M_bank, rng=rng, n_cosmic=int(cfg["REF_size"].get("COSMIC", 0)), n_mock=int(cfg["REF_size"].get("MOCK", 0)))
     titer_signature, pool, M_pool = choose_titration_signature(pool, M_pool, bank, M_bank, cfg, mode, rng)
     rows = []
     for step in cfg.get("titer_steps", [0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6]):
         for rep in range(int(cfg.get("titer_nsmps", 12))):
             sid = f"T{len(rows):06d}"
             rows.append(make_titration_row(sid, pool, cfg, mode, titer_signature, step, rng, rep))
-    batch = data_v9.assemble_batch(rows, pool, M_pool, batch_kind="titration", batch_id=batch_id)
+    batch = s02_data.assemble_batch(rows, pool, M_pool, batch_kind="titration", batch_id=batch_id)
     batch["M_sampl_meta"]["noise_in_band_ratio"] = in_band_ratio(batch)
     return batch
 
@@ -377,9 +290,9 @@ def generate_titration_batch(bank, M_bank, cfg, mode, rng, batch_id):
 def add_observed_cosine(batch):
     obs = []
     for sid in batch["X_count_data"].index:
-        p = data_v9.normalize_arr(batch["X_count_data"].loc[sid].to_numpy(float))
+        p = s02_data.normalize_arr(batch["X_count_data"].loc[sid].to_numpy(float))
         t = batch["X_profl_true"].loc[sid].to_numpy(float)
-        obs.append(float(data_v9.cosine_vec_mat(p, t.reshape(1, -1))[0]))
+        obs.append(float(s02_data.cosine_vec_mat(p, t.reshape(1, -1))[0]))
     batch["M_sampl_meta"]["observed_cosine"] = obs
     return batch
 
@@ -448,68 +361,7 @@ def ref_mask_from_benchmark(batch, full_reference=True):
 # ============================================================================
 
 
-def r_seconds(runner):
-    path = getattr(runner, "output_dir", None)
-    name = getattr(runner, "method_name", None)
-    if path is None or name is None:
-        return None
-    for suffix in ["__runtime.tsv", "__python_wall_runtime.tsv"]:
-        f = Path(path) / f"{name}{suffix}"
-        if f.exists():
-            df = pd.read_csv(f, sep="\t")
-            col = "seconds" if "seconds" in df.columns else df.columns[-1]
-            return float(df[col].iloc[0])
-    return None
 
-
-def standardize_method_result(out, sample_index=None, ref_index=None, context_index=None):
-    """Return one explicit result dictionary: composition, reconstruction and OOD mass."""
-    if isinstance(out, dict):
-        comp = out.get("compo", out.get("composition"))
-        recon, ood = out.get("recon"), out.get("ood")
-    elif isinstance(out, (tuple, list)) and len(out) >= 2:
-        comp, recon = out[:2]
-        ood = out[2] if len(out) > 2 else None
-    else:
-        raise ValueError(f"Unsupported method result: {type(out)}")
-    if comp is None or recon is None:
-        raise ValueError("A method result must contain composition and reconstruction")
-    comp, recon = comp.copy(), recon.copy()
-    if sample_index is not None:
-        comp = comp.reindex(index=sample_index, columns=ref_index, fill_value=0.0)
-        recon = recon.reindex(index=sample_index, columns=context_index, fill_value=0.0)
-    if ood is None:
-        ood = pd.DataFrame(0.0, index=comp.index, columns=["OOD"])
-    else:
-        ood = ood.copy().reindex(index=comp.index, columns=["OOD"], fill_value=0.0)
-    return {"compo": comp, "recon": recon, "ood": ood}
-
-
-def RUN_method_timed(key, runner, batch, ref_mask, method_results=None, timing_rows=None, label=None,
-                     unit_label=None, verbose=True):
-    """Run one method and store a standardized, visibly named result dictionary."""
-    label = label or METHOD_LABELS.get(key, key)
-    n = int(batch["X_profl_data"].shape[0])
-    prefix = f"{unit_label} | " if unit_label else ""
-    log_msg(f"{prefix}{label} start: n_samples={n}", verbose)
-    t0 = time.perf_counter()
-    X_input = batch["X_count_data"] if key in INTEGER_INPUT_METHODS else batch["X_profl_data"]
-    input_repr = "integer_counts" if key in INTEGER_INPUT_METHODS else "mixed_count_or_profile"
-    out = standardize_method_result(runner(X_input, batch["R_refsigpool"], ref_mask),
-                                    X_input.index, batch["R_refsigpool"].index, X_input.columns)
-    wall = time.perf_counter() - t0
-    rt = r_seconds(runner)
-    sec = rt if rt is not None else wall
-    note = "method internal runtime" if rt is not None else "Python wall runtime"
-    row = {"method": key, "method_label": label, "wall_seconds": wall,
-           "inference_seconds": sec, "sec_per_1000_samples": sec / max(n, 1) * 1000,
-           "timer_note": note, "input_representation": input_repr}
-    log_msg(f"{prefix}{label} done: {sec:.2f}s, {row['sec_per_1000_samples']:.2f}s / 1000 samples", verbose)
-    if method_results is not None:
-        method_results[key] = out
-    if timing_rows is not None:
-        timing_rows.append(row)
-    return out
 
 def prefix_batch_sample_ids(batch, unit_label):
     out = copy.deepcopy(batch)
@@ -524,11 +376,10 @@ def prefix_batch_sample_ids(batch, unit_label):
     out["batch_info"]["unit_label"] = unit_label
     return out, mapper
 
-
 def rename_method_result_samples(method_results, mapper):
     renamed = {}
     for key, out in method_results.items():
-        out = standardize_method_result(out)
+        out = s06_wrap.standardize_method_result(out)
         renamed[key] = {name: frame.rename(index=mapper) for name, frame in out.items()}
     return renamed
 
@@ -569,7 +420,7 @@ def combine_benchmark_units(unit_records):
 def external_catalog_batch(X_count, Y_compo, R_refsigpool, M_refsigpool=None, *, ood_signatures=(), batch_id="external"):
     """Adapt externally simulated SBS96 counts + ground truth to the benchmark batch schema."""
     X_count = X_count.astype(float).copy()
-    R = data_v9.standardize_refsig(R_refsigpool)
+    R = s02_data.standardize_refsig(R_refsigpool)
     X_count = X_count.reindex(columns=R.columns, fill_value=0.0)
     Y = Y_compo.reindex(index=X_count.index, columns=R.index, fill_value=0.0).astype(float)
     row_sum = Y.sum(axis=1).replace(0, np.nan)
@@ -591,12 +442,10 @@ def external_catalog_batch(X_count, Y_compo, R_refsigpool, M_refsigpool=None, *,
     meta["n_ood"] = y_ood.sum(axis=1)
     meta["noise_cosine"] = np.nan
     meta["observed_cosine"] = np.nan
-    batch = {
-        "R_refsigpool": R, "M_refsigpool": M_ref, "M_context_meta": data_v9.build_context_meta(), "M_sampl_meta": meta,
-        "Y_compo_true": Y, "Y_count_true": Y.mul(meta["depth"], axis=0), "Y_active_mask": Y.gt(0).astype(int),
-        "Y_prior_mask": y_prior.astype(int), "Y__OOD__mask": y_ood.astype(int), "Y_compo_mask": y_mask.astype(int),
-        "X_profl_true": X_prof.copy(), "X_profl_noisy": X_prof.copy(), "X_count_data": X_count, "X_profl_data": X_count.astype(float),
-    }
+    batch = {"R_refsigpool": R, "M_refsigpool": M_ref, "M_context_meta": s02_data.build_context_meta(), "M_sampl_meta": meta,
+             "Y_compo_true": Y, "Y_count_true": Y.mul(meta["depth"], axis=0), "Y_active_mask": Y.gt(0).astype(int),
+             "Y_prior_mask": y_prior.astype(int), "Y__OOD__mask": y_ood.astype(int), "Y_compo_mask": y_mask.astype(int),
+             "X_profl_true": X_prof.copy(), "X_profl_noisy": X_prof.copy(), "X_count_data": X_count, "X_profl_data": X_count.astype(float),}
     batch["batch_info"] = {"batch_id": batch_id, "batch_kind": "external", "n_samples": len(X_count), "n_ref": len(R), "n_context": R.shape[1]}
     return batch
 
@@ -605,36 +454,12 @@ def external_catalog_batch(X_count, Y_compo, R_refsigpool, M_refsigpool=None, *,
 # Benchmark metrics and visualization
 # ============================================================================
 
-
-def metric_mse(a, b):
-    return float(np.mean((np.asarray(a, dtype=float) - np.asarray(b, dtype=float)) ** 2))
-
-
-def metric_cos(a, b):
-    a = np.asarray(a, dtype=float)
-    b = np.asarray(b, dtype=float)
-    d = float(np.linalg.norm(a) * np.linalg.norm(b))
-    if d < 1e-12:
-        return 1.0 if np.linalg.norm(a - b) < 1e-12 else 0.0
-    return float(np.dot(a, b) / d)
-
-
-def metric_r2(a, b):
-    a = np.asarray(a, dtype=float)
-    b = np.asarray(b, dtype=float)
-    ss = float(np.sum((a - b) ** 2))
-    tt = float(np.sum((a - np.mean(a)) ** 2))
-    if tt < 1e-12:
-        return 1.0 if ss < 1e-12 else 0.0
-    return float(1.0 - ss / tt)
-
-
 def active_metrics(y_true, y_pred, threshold=0.01, return_precision=False):
     yt = np.asarray(y_true, dtype=float).ravel() > threshold
     yp = np.asarray(y_pred, dtype=float).ravel() > threshold
-    tp = float(np.sum(yt & yp))
-    fp = float(np.sum(~yt & yp))
-    fn = float(np.sum(yt & ~yp))
+    tp = float(np.sum( yt &  yp))
+    fp = float(np.sum(~yt &  yp))
+    fn = float(np.sum( yt & ~yp))
     tn = float(np.sum(~yt & ~yp))
     sens = tp / max(tp + fn, 1e-12)
     spec = tn / max(tn + fp, 1e-12)
@@ -667,9 +492,8 @@ def _backfill_active_binary_metrics(metrics, Y_true, result_dir, threshold=0.01,
     have_methods = set(out["method"].dropna().astype(str))
     pieces = []
     for method in sorted(have_methods, key=natural_sort_key):
-        pred_path = Path(result_dir) / f"{method}__pred_compo.tsv"
-        if not pred_path.exists():
-            continue
+        pred_path = Path(result_dir) / f"{method_file(method)}__pred_compo.tsv"
+        if not pred_path.exists(): continue
         try:
             pred = pd.read_csv(pred_path, sep="	", index_col=0).astype(float)
         except Exception:
@@ -684,18 +508,14 @@ def _backfill_active_binary_metrics(metrics, Y_true, result_dir, threshold=0.01,
                          "active_sensitivity": sens, "active_specificity": spec,
                          "active_precision": prec, "active_F1": f1})
         pieces.append(pd.DataFrame(rows))
-    if not pieces:
-        return out
+    if not pieces: return out
     back = pd.concat(pieces, ignore_index=True)
     out = out.merge(back, on=["sample_id", "method"], how="left", suffixes=("", "__recalc"))
     for col in need_cols:
         rec = f"{col}__recalc"
-        if rec not in out.columns:
-            continue
-        if col not in out.columns:
-            out[col] = out[rec]
-        else:
-            out[col] = out[col].where(out[col].notna() & (~overwrite), out[rec])
+        if rec not in out.columns: continue
+        if col not in out.columns: out[col] = out[rec]
+        else:                      out[col] = out[col].where(out[col].notna() & (~overwrite), out[rec])
         out = out.drop(columns=[rec])
     return out
 
@@ -712,7 +532,7 @@ def compute_benchmark_metrics(batch, method_results):
     smp = batch["Y_compo_true"].index
     ref = batch["R_refsigpool"].index
     ctx = batch["R_refsigpool"].columns
-    results = {key: standardize_method_result(out, smp, ref, ctx) for key, out in method_results.items()}
+    results = {key: s06_wrap.standardize_method_result(out, smp, ref, ctx) for key, out in method_results.items()}
     compo = {key: out["compo"] for key, out in results.items()}
     recon = {key: out["recon"] for key, out in results.items()}
     ood = {key: out["ood"] for key, out in results.items()}
@@ -744,15 +564,15 @@ def compute_benchmark_metrics(batch, method_results):
             known_keep = ~true_ood_mask.loc[sid].to_numpy(bool)
             y_all = true_all.loc[sid].to_numpy(float)
             y_pred_all = c.loc[sid].to_numpy(float)
-            known_mse = metric_mse(y_all[known_keep], y_pred_all[known_keep]) if known_keep.any() else np.nan
-            known_r2 = metric_r2(y_all[known_keep], y_pred_all[known_keep]) if known_keep.any() else np.nan
+            known_mse = s04_util.calc__mse(y_all[known_keep], y_pred_all[known_keep]) if known_keep.any() else np.nan
+            known_r2 = s04_util.calc___R2(y_all[known_keep], y_pred_all[known_keep]) if known_keep.any() else np.nan
 
             p_mask = pair_mask.loc[sid].to_numpy(bool)
             shared_keep = ~p_mask
             paired_has = bool(p_mask.any())
-            paired_known_mse = metric_mse(y_all[shared_keep], y_pred_all[shared_keep]) if shared_keep.any() else np.nan
-            paired_known_r2 = metric_r2(y_all[shared_keep], y_pred_all[shared_keep]) if shared_keep.any() else np.nan
-            paired_known_cos = metric_cos(y_all[shared_keep], y_pred_all[shared_keep]) if shared_keep.any() else np.nan
+            paired_known_mse = s04_util.calc__mse(y_all[shared_keep], y_pred_all[shared_keep]) if shared_keep.any() else np.nan
+            paired_known_r2 = s04_util.calc___R2(y_all[shared_keep], y_pred_all[shared_keep]) if shared_keep.any() else np.nan
+            paired_known_cos = s04_util.calc__cos(y_all[shared_keep], y_pred_all[shared_keep]) if shared_keep.any() else np.nan
             target_true = float(y_all[p_mask].sum()) if paired_has else 0.0
             use_ooc = bool(meta.loc[sid, "use_OOC"]) if "use_OOC" in meta.columns else bool(true_ood_mask.loc[sid].any())
             target_pred = float(oo.loc[sid]) if use_ooc else (float(y_pred_all[p_mask].sum()) if paired_has else 0.0)
@@ -761,24 +581,24 @@ def compute_benchmark_metrics(batch, method_results):
 
             n_active = int((y_all > 0).sum())
             depth_actual = float(meta.loc[sid, "depth"]) if "depth" in meta.columns and pd.notna(meta.loc[sid, "depth"]) else np.nan
-            rows.append({"sample_id": sid, "method": key, "method_label": METHOD_LABELS.get(key, key),
-                         "composition_mse": metric_mse(yt, yp), "composition_sse": float(np.sum((yt - yp) ** 2)),
-                         "oracle_full_mse": metric_mse(y_all, y_pred_all), "oracle_full_sse": float(np.sum((y_all - y_pred_all) ** 2)),
-                         "oracle_full_rmse": float(np.sqrt(metric_mse(y_all, y_pred_all))), "oracle_full_tae": float(np.sum(np.abs(y_all - y_pred_all))),
-                         "composition_r2": metric_r2(yt, yp), "composition_r2_clip0": max(0.0, metric_r2(yt, yp)), "composition_cos": metric_cos(yt, yp),
+            rows.append({"sample_id": sid, "method": key, "method_label": s04_util.METHOD_LABELS.get(key, key),
+                         "composition_mse": s04_util.calc__mse(yt, yp), "composition_sse": float(np.sum((yt - yp) ** 2)),
+                         "oracle_full_mse": s04_util.calc__mse(y_all, y_pred_all), "oracle_full_sse": float(np.sum((y_all - y_pred_all) ** 2)),
+                         "oracle_full_rmse": float(np.sqrt(s04_util.calc__mse(y_all, y_pred_all))), "oracle_full_tae": float(np.sum(np.abs(y_all - y_pred_all))),
+                         "composition_r2": s04_util.calc___R2(yt, yp), "composition_r2_clip0": max(0.0, s04_util.calc___R2(yt, yp)), "composition_cos": s04_util.calc__cos(yt, yp),
                          "known_signature_mse": known_mse, "known_signature_r2": known_r2,
-                         "recon_mse": metric_mse(rt, rp), "recon_r2": metric_r2(rt, rp),
-                         "recon_r2_clip0": max(0.0, metric_r2(rt, rp)), "recon_cos": metric_cos(rt, rp),
+                         "recon_mse": s04_util.calc__mse(rt, rp), "recon_r2": s04_util.calc___R2(rt, rp),
+                         "recon_r2_clip0": max(0.0, s04_util.calc___R2(rt, rp)), "recon_cos": s04_util.calc__cos(rt, rp),
                          "true_ood_mass": float(true_ood_mass.loc[sid]), "pred_ood_mass": float(oo.loc[sid]),
-                         "positive_residual_mass": float(pr.sum()), "residual_ood_profile_mse": metric_mse(ood_vec, pr),
-                         "residual_ood_profile_r2": metric_r2(ood_vec, pr), "residual_ood_profile_cos": metric_cos(ood_vec, pr),
+                         "positive_residual_mass": float(pr.sum()), "residual_ood_profile_mse": s04_util.calc__mse(ood_vec, pr),
+                         "residual_ood_profile_r2": s04_util.calc___R2(ood_vec, pr), "residual_ood_profile_cos": s04_util.calc__cos(ood_vec, pr),
                          "active_sensitivity": sens, "active_specificity": spec, "active_precision": prec, "active_F1": f1,
                          "true_n_active": n_active, "active_bin_actual": _active_bin_label(n_active), "depth_actual": depth_actual,
                          "use_OOC": use_ooc, "paired_variant": meta.loc[sid, "paired_variant"] if "paired_variant" in meta.columns else ("random_OOC" if use_ooc else "no_OOC"),
                          "paired_has_OOC": paired_has, "paired_known_mse": paired_known_mse, "paired_known_r2": paired_known_r2,
                          "paired_known_cos": paired_known_cos, "paired_target_true": target_true, "paired_target_pred": target_pred,
                          "paired_target_sqerr": (target_true - target_pred) ** 2,
-                         "paired_collapsed_mse": metric_mse(collapsed_true, collapsed_pred),
+                         "paired_collapsed_mse": s04_util.calc__mse(collapsed_true, collapsed_pred),
                          "paired_collapsed_sse": float(np.sum((collapsed_true - collapsed_pred) ** 2))})
     metrics = pd.DataFrame(rows)
     summary = summarize_metrics(metrics)
@@ -804,8 +624,8 @@ def summarize_metrics(metrics):
             gg = g[g["paired_has_OOC"].astype(bool)]
             if len(gg):
                 yt = gg["paired_target_true"].to_numpy(float); yp = gg["paired_target_pred"].to_numpy(float)
-                extra.append({"method": keys[0], "method_label": keys[1], "paired_target_mse": metric_mse(yt, yp),
-                              "paired_target_r2": metric_r2(yt, yp), "paired_target_n": int(len(gg))})
+                extra.append({"method": keys[0], "method_label": keys[1], "paired_target_mse": s04_util.calc__mse(yt, yp),
+                              "paired_target_r2": s04_util.calc___R2(yt, yp), "paired_target_n": int(len(gg))})
         if extra:
             summary = summary.merge(pd.DataFrame(extra), on=group_cols, how="left")
     return summary
@@ -829,15 +649,15 @@ def plot_profile_noise_qc(batch, span=0.005, ax=None, title="Profile-noise QC"):
 
 
 def plot_compo_scatter_grid(true_compo, pred_compo, methods=None, title_prefix="", max_points=8000):
-    methods = methods or [m for m in METHOD_ORDER if m in pred_compo]
+    methods = methods or [m for m in s04_util.METHOD_ORDER if m in pred_compo]
     n = max(1, len(methods))
     ncols = min(3, n)
     nrows = int(math.ceil(n / ncols))
     fig, axes = plt.subplots(nrows, ncols, figsize=(4.7 * ncols, 4.2 * nrows), constrained_layout=True)
     axes = np.asarray(axes).reshape(-1)
     for ax, key in zip(axes, methods):
-        SgF_util.plot_scatter_compo(true_compo, pred_compo[key].reindex_like(true_compo).fillna(0.0),
-                                    max_points=max_points, title=f"{title_prefix}{METHOD_LABELS.get(key, key)}", fig=fig, ax=ax)
+        s04_util.plot_scatter_compo(true_compo, pred_compo[key].reindex_like(true_compo).fillna(0.0),
+                                    max_points=max_points, title=f"{title_prefix}{s04_util.METHOD_LABELS.get(key, key)}", fig=fig, ax=ax)
     for ax in axes[len(methods):]:
         ax.axis("off")
     return fig, axes
@@ -845,7 +665,7 @@ def plot_compo_scatter_grid(true_compo, pred_compo, methods=None, title_prefix="
 
 def plot_metric_hist_grid(metrics, metric_cols=None, methods=None, title="Per-sample metric distributions"):
     metric_cols = metric_cols or ["composition_mse", "composition_r2", "composition_cos", "recon_mse", "recon_r2", "recon_cos"]
-    methods = methods or [m for m in METHOD_ORDER if m in set(metrics["method"])]
+    methods = methods or [m for m in s04_util.METHOD_ORDER if m in set(metrics["method"])]
     fig, axes = plt.subplots(max(1, len(methods)), len(metric_cols), figsize=(3.0 * len(metric_cols), 2.0 * max(1, len(methods))),
                              sharex="col", sharey="col", constrained_layout=True)
     axes = np.atleast_2d(axes)
@@ -871,7 +691,7 @@ def plot_metric_hist_grid(metrics, metric_cols=None, methods=None, title="Per-sa
             if i == 0:
                 ax.set_title(col.replace("_", "\n"), fontsize=9)
             if j == 0:
-                ax.set_ylabel(METHOD_LABELS.get(method, method))
+                ax.set_ylabel(s04_util.METHOD_LABELS.get(method, method))
     fig.suptitle(title)
     return fig, axes
 
@@ -885,7 +705,7 @@ def plot_ood_scatter_grid(true_ood_mass, pred_ood, methods=None, title_prefix="O
         ax.scatter(true_ood_mass, y, s=16, alpha=0.70)
         ax.plot([-0.02, 1.02], [-0.02, 1.02], "k--", lw=1)
         ax.set(xlim=(-0.02, 1.02), ylim=(-0.02, 1.02), xlabel="true OOD mass", ylabel="predicted OOD mass",
-               title=f"{title_prefix}{METHOD_LABELS.get(method, method)}")
+               title=f"{title_prefix}{s04_util.METHOD_LABELS.get(method, method)}")
     return fig, axes
 
 
@@ -905,7 +725,7 @@ def _format_condition_key(value):
 
 
 def _filter_method(df, method):
-    label = METHOD_LABELS.get(method, method)
+    label = s04_util.METHOD_LABELS.get(method, method)
     return df[df["method"].eq(method) | df["method_label"].eq(method) | df["method_label"].eq(label)]
 
 
@@ -931,14 +751,14 @@ def plot_metric_heatmap(summary_all, ax, x_col, y_col, method, metric="compositi
         ma, mb = one(a), one(b)
         ma, mb = ma.align(mb, join="outer")
         mat = ma - mb
-        title = f"{METHOD_LABELS.get(a,a)} - {METHOD_LABELS.get(b,b)}: {metric}"
+        title = f"{s04_util.METHOD_LABELS.get(a,a)} - {s04_util.METHOD_LABELS.get(b,b)}: {metric}"
         if cmap is None: cmap = "coolwarm"
         if vlim is None:
             vmax = np.nanmax(np.abs(mat.to_numpy(float))) if np.isfinite(mat.to_numpy(float)).any() else 1.0
             vmax = max(float(vmax), 1e-12); vlim = (-vmax, vmax)
     else:
         mat = one(method)
-        title = f"{METHOD_LABELS.get(method,method)}: {metric}"
+        title = f"{s04_util.METHOD_LABELS.get(method,method)}: {metric}"
         if cmap is None: cmap = "viridis"
         if vlim is None and ("r2" in metric.lower() or "cos" in metric.lower() or "f1" in metric.lower() or "precision" in metric.lower() or "sensitivity" in metric.lower()):
             vlim = (0, 1)
@@ -963,133 +783,27 @@ def annotate_matrix(ax, mat):
                 ax.text(j, i, f"{vals[i, j]:.2f}", ha="center", va="center", fontsize=8)
 
 
-def plot_grouped_method_boxplot(summary_all, ax, condition_col, metric="composition_r2_mean", condition_order=None,
-                                method_order=None, filters=None, showfliers=False, method_colors=None, legend=True,
-                                box_width=0.72, group_gap=0.35, x_axis="condition", condition_colors=None):
-    """Grouped boxplot. condition_col may be a string or list; x_axis may be condition or method."""
-    df = summary_all.copy()
-    if filters:
-        for key, val in filters.items():
-            vals = val if isinstance(val, (list, tuple, set)) else [val]
-            df = df[df[key].isin(vals)]
-    cond_cols = _condition_cols(condition_col)
-    missing = [c for c in cond_cols if c not in df.columns]
-    if missing: raise KeyError(f"boxplot condition columns not found: {missing}")
-    df = df.copy(); df["__condition__"] = _tuple_key_frame(df, cond_cols)
-    available = list(dict.fromkeys(df["__condition__"].dropna().tolist()))
-    condition_order = list(condition_order or available)
-    method_order = list(method_order or [m for m in METHOD_ORDER if m in set(df["method"])])
-    if not condition_order or not method_order: return {"positions": [], "labels": [], "data": []}
-
-    method_colors = METHOD_COLORS if method_colors is None else method_colors
-    cycle = plt.rcParams["axes.prop_cycle"].by_key().get("color", [f"C{i}" for i in range(10)])
-    mcolors = {m: method_colors.get(m, method_colors.get(METHOD_LABELS.get(m,m), cycle[j % len(cycle)])) for j,m in enumerate(method_order)}
-    ccolors = {c: (condition_colors or {}).get(c, cycle[j % len(cycle)]) for j,c in enumerate(condition_order)}
-
-    x_axis = str(x_axis).lower()
-    if x_axis not in {"condition", "method"}: raise ValueError("x_axis must be 'condition' or 'method'")
-    majors = condition_order if x_axis == "condition" else method_order
-    minors = method_order if x_axis == "condition" else condition_order
-    cluster_width = min(0.82, max(0.45, len(minors) * 0.11)); one_width = cluster_width / max(len(minors), 1)
-    centers = np.arange(len(majors), dtype=float) * (1.0 + float(group_gap))
-    positions, data, labels = [], [], []
-    for i, major in enumerate(majors):
-        for j, minor in enumerate(minors):
-            cond, method = (major, minor) if x_axis == "condition" else (minor, major)
-            vals = df.loc[df["__condition__"].map(lambda x: x == cond) & df["method"].eq(method), metric].dropna().to_numpy(float)
-            if not vals.size: continue
-            pos = centers[i] + (j - (len(minors)-1)/2.0) * one_width
-            color = mcolors[method] if x_axis == "condition" else ccolors[cond]
-            bp = ax.boxplot([vals], positions=[pos], widths=one_width*box_width, showfliers=showfliers, patch_artist=True, manage_ticks=False,
-                            medianprops={"color":"#222222","linewidth":1.8}, whiskerprops={"color":"#222222","linewidth":1.2},
-                            capprops={"color":"#222222","linewidth":1.2}, boxprops={"edgecolor":"#222222","linewidth":1.2})
-            bp["boxes"][0].set_facecolor(color)
-            positions.append(pos); data.append(vals); labels.append(METHOD_LABELS.get(method,method))
-    ticklabels = [_format_condition_key(x) for x in majors] if x_axis == "condition" else [METHOD_LABELS.get(x,x) for x in majors]
-    ax.set_xticks(centers, ticklabels)
-    ax.set_xlabel(" × ".join(c.replace("_bin","").replace("_"," ").title() for c in cond_cols) if x_axis=="condition" else "Method")
-    ax.set_ylabel(metric)
-    if legend:
-        if x_axis == "condition":
-            handles=[patches.Patch(facecolor=mcolors[m],edgecolor="#222222",label=METHOD_LABELS.get(m,m)) for m in method_order]
-        else:
-            handles=[patches.Patch(facecolor=ccolors[c],edgecolor="#222222",label=" | ".join(map(str,c)) if isinstance(c,tuple) else str(c)) for c in condition_order]
-        ax.legend(handles=handles, frameon=False, ncol=min(4,len(handles)))
-    return {"positions":positions,"labels":labels,"data":data,"centers":centers,"method_colors":mcolors,"condition_colors":ccolors}
-
-
-def plot_grouped_method_violin(metrics_all, ax, condition_col, metric="composition_r2", condition_order=None, method_order=None,
-                               filters=None, split=None, split_order=None, method_colors=None, legend=True, show_median=True,
-                               violin_width=0.88, group_gap=0.35):
-    """Violin analogue of plot_grouped_method_boxplot; optional two-level split draws left/right halves."""
-    df=metrics_all.copy()
-    if filters:
-        for key,val in filters.items():
-            vals=val if isinstance(val,(list,tuple,set)) else [val]; df=df[df[key].isin(vals)]
-    cond_cols=_condition_cols(condition_col); missing=[c for c in cond_cols if c not in df.columns]
-    if missing: raise KeyError(f"violin condition columns not found: {missing}")
-    df=df.copy(); df["__condition__"]=_tuple_key_frame(df,cond_cols)
-    condition_order=list(condition_order or list(dict.fromkeys(df["__condition__"].dropna().tolist())))
-    method_order=list(method_order or [m for m in METHOD_ORDER if m in set(df["method"])])
-    method_colors=METHOD_COLORS if method_colors is None else method_colors
-    cycle=plt.rcParams["axes.prop_cycle"].by_key().get("color",[f"C{i}" for i in range(10)])
-    colors={m:method_colors.get(m,method_colors.get(METHOD_LABELS.get(m,m),cycle[j%len(cycle)])) for j,m in enumerate(method_order)}
-    split_cols=[] if split is None else _condition_cols(split)
-    if len(split_cols)>1: raise ValueError("split currently accepts one column with exactly two levels")
-    split_col=split_cols[0] if split_cols else None
-    split_vals=[] if split_col is None else list(split_order or list(dict.fromkeys(df[split_col].dropna().tolist())))
-    if split_col is not None and len(split_vals)!=2: raise ValueError(f"split column {split_col} must have exactly two plotted levels; got {split_vals}")
-    centers=np.arange(len(condition_order),dtype=float)*(1.0+float(group_gap)); cluster_width=min(0.82,max(0.45,len(method_order)*0.11)); one_width=cluster_width/max(len(method_order),1)
-    split_alpha=[0.48,0.90]
-    for i,cond in enumerate(condition_order):
-        for j,method in enumerate(method_order):
-            pos=centers[i]+(j-(len(method_order)-1)/2.0)*one_width
-            base=df[df["__condition__"].eq(cond)&df["method"].eq(method)]
-            groups=[(None,base)] if split_col is None else [(sv,base[base[split_col].eq(sv)]) for sv in split_vals]
-            for k,(sv,g) in enumerate(groups):
-                vals=g[metric].dropna().to_numpy(float)
-                if not len(vals): continue
-                vp=ax.violinplot([vals],positions=[pos],widths=one_width*violin_width,showmedians=False,showextrema=False)
-                body=vp["bodies"][0]; body.set_facecolor(colors[method]); body.set_edgecolor("#222222"); body.set_linewidth(1.0); body.set_alpha(split_alpha[k] if split_col else 0.82)
-                if split_col is not None:
-                    verts=body.get_paths()[0].vertices
-                    verts[:,0]=np.minimum(verts[:,0],pos) if k==0 else np.maximum(verts[:,0],pos)
-                if show_median:
-                    med=float(np.median(vals)); half=one_width*violin_width*0.18
-                    if split_col is None: ax.plot([pos-half,pos+half],[med,med],color="#222222",lw=1.4,zorder=4)
-                    elif k==0: ax.plot([pos-half,pos],[med,med],color="#222222",lw=1.3,zorder=4)
-                    else: ax.plot([pos,pos+half],[med,med],color="#222222",lw=1.3,zorder=4)
-    ax.set_xticks(centers,[_format_condition_key(x) for x in condition_order]); ax.set_xlabel(" × ".join(c.replace("_bin","").replace("_"," ").title() for c in cond_cols)); ax.set_ylabel(metric)
-    if legend:
-        mh=[patches.Patch(facecolor=colors[m],edgecolor="#222222",label=METHOD_LABELS.get(m,m)) for m in method_order]
-        leg1=ax.legend(handles=mh,frameon=False,ncol=min(4,len(mh)),loc="upper left"); ax.add_artist(leg1)
-        if split_col is not None:
-            sh=[patches.Patch(facecolor="#888888",edgecolor="#222222",alpha=split_alpha[k],label=f"{split_col}={sv}") for k,sv in enumerate(split_vals)]
-            ax.legend(handles=sh,frameon=False,loc="upper right")
-    return {"centers":centers,"method_colors":colors,"split_values":split_vals}
-
-
 # ============================================================================
 # Result persistence and batch-result loading
 # ============================================================================
 
 
 def save_benchmark_outputs(batch, method_results, condition_dir, timing=None, make_plots=True, prefix="benchmark"):
-    condition_dir = ensure_dir(condition_dir)
+    condition_dir = s04_util.ensure_dir(condition_dir)
     with open(condition_dir / f"{prefix}__batch.pkl", "wb") as f:
         pickle.dump(batch, f)
     for key, val in batch.items():
         if isinstance(val, pd.DataFrame):
-            data_v9.dataframe_for_tsv(val).to_csv(condition_dir / f"{prefix}__{key}.tsv", sep="\t")
+            s02_data.dataframe_for_tsv(val).to_csv(condition_dir / f"{prefix}__{key}.tsv", sep="\t")
     metrics, summary, compo, recon, ood, residuals = compute_benchmark_metrics(batch, method_results)
     metrics.to_csv(condition_dir / "per_sample_metrics.tsv", sep="\t", index=False)
     summary.to_csv(condition_dir / "summary.tsv", sep="\t", index=False)
     if timing is not None:
         timing.to_csv(condition_dir / "method_runtime.tsv", sep="\t", index=False)
     for key in compo:
-        compo[key].to_csv(condition_dir / f"{key}__pred_compo.tsv", sep="\t")
-        recon[key].to_csv(condition_dir / f"{key}__pred_recon.tsv", sep="\t")
-        ood[key].to_csv(condition_dir / f"{key}__pred_ood.tsv", sep="\t")
+        compo[key].to_csv(condition_dir / f"{method_file(key)}__pred_compo.tsv", sep="\t")
+        recon[key].to_csv(condition_dir / f"{method_file(key)}__pred_recon.tsv", sep="\t")
+        ood[key].to_csv(condition_dir / f"{method_file(key)}__pred_ood.tsv", sep="\t")
         residuals[key].to_csv(condition_dir / f"{key}__positive_residual.tsv", sep="\t")
     if make_plots:
         save_standard_plots(batch, metrics, compo, ood, condition_dir)
@@ -1113,15 +827,15 @@ def save_standard_plots(batch, metrics, compo, ood, condition_dir):
 def _normalise_methods_spec(methods):
     """Return a clean list of method names from list-like, comma text, JSON text, or repr text."""
     if methods is None:
-        return list(METHOD_ORDER)
+        return list(s04_util.METHOD_ORDER)
     if isinstance(methods, float) and np.isnan(methods):
-        return list(METHOD_ORDER)
+        return list(s04_util.METHOD_ORDER)
     if isinstance(methods, np.ndarray):
         methods = methods.tolist()
     if isinstance(methods, str):
         text = methods.strip()
         if text in {"", "auto", "None", "nan"}:
-            return list(METHOD_ORDER)
+            return list(s04_util.METHOD_ORDER)
         parsed = None
         if (text.startswith("[") and text.endswith("]")) or (text.startswith("(") and text.endswith(")")):
             try:
@@ -1148,13 +862,13 @@ def expected_files(condition_dir, methods):
     base = ["benchmark__batch.pkl", "per_sample_metrics.tsv", "summary.tsv", "method_runtime.tsv"]
     method_files = []
     for method in methods:
-        method_files.extend([f"{method}__pred_compo.tsv", f"{method}__pred_recon.tsv", f"{method}__pred_ood.tsv"])
+        method_files.extend([f"{method_file(method)}__pred_compo.tsv", f"{method_file(method)}__pred_recon.tsv", f"{method_file(method)}__pred_ood.tsv"])
     return [Path(condition_dir) / x for x in base + method_files]
 
 
 def read_condition_outputs(condition_dir, methods=None):
     condition_dir = Path(condition_dir)
-    methods = _normalise_methods_spec(methods or METHOD_ORDER)
+    methods = _normalise_methods_spec(methods or s04_util.METHOD_ORDER)
     files = expected_files(condition_dir, methods)
     exists = {p.name: p.exists() for p in files}
     complete = all(exists.values())
@@ -1181,8 +895,7 @@ def _config_scalar_for_column(value):
 
 
 def attach_config_columns(df, config_row):
-    if df.empty:
-        return df
+    if df.empty: return df
     out = df.copy()
     for key, value in config_row.items():
         if key not in out.columns:
@@ -1193,7 +906,7 @@ def attach_config_columns(df, config_row):
 def read_submitted_results(job_table, methods=None):
     statuses, summaries, metrics, timings = [], [], [], []
     for _, row in job_table.iterrows():
-        row_methods = methods if methods is not None else row.get("methods", METHOD_ORDER)
+        row_methods = methods if methods is not None else row.get("methods", s04_util.METHOD_ORDER)
         status, summary, metric, timing = read_condition_outputs(row["condition_dir"], methods=row_methods)
         row_dict = row.to_dict()
         statuses.append(attach_config_columns(status, row_dict))
@@ -1206,24 +919,6 @@ def read_submitted_results(job_table, methods=None):
 # Batch-job bookkeeping and programmatic benchmark entry points
 # ============================================================================
 
-
-def make_job_table(root, modes, depth_bins, noise_bins, compo_bins, active_bins, cosmic_signatures=None, methods_by_mode=None):
-    rows = []
-    for mode in modes:
-        mode = normalize_mode(mode)
-        active_values = active_bins if mode in {"no_ood", "random"} else ["NA"]
-        signatures = cosmic_signatures if mode == "cosmic_titration" and cosmic_signatures else [None]
-        for depth in depth_bins:
-            for noise in noise_bins:
-                for compo in compo_bins:
-                    for active in active_values:
-                        for sig in signatures:
-                            cdir = condition_path(root, mode, noise, depth, active, compo, signature=sig)
-                            rows.append({"mode": mode, "depth": depth, "noise": noise, "compo": str(compo),
-                                         "active": active, "signature": sig, "condition_dir": str(cdir),
-                                         "methods": (methods_by_mode or {}).get(mode, METHOD_ORDER)})
-    return pd.DataFrame(rows)
-
 def batch_progress_summary(batch):
     meta = batch["M_sampl_meta"]
     n_sample = int(batch["X_profl_data"].shape[0])
@@ -1233,32 +928,6 @@ def batch_progress_summary(batch):
     sig = meta["titer_signature"].iloc[0] if "titer_signature" in meta and len(meta) else None
     target = f", titer_signature={sig}" if sig not in {None, "", "nan"} else ""
     return f"n_samples={n_sample}, n_ref_pool={n_ref}, n_ood_samples={n_ood}, noise_in_band={ratio:.3f}{target}"
-
-
-def run_benchmark_unit(bank, M_bank, cfg, mode, unit_label, runners, method_keys=None, seed=0,
-                       save_dir=None, make_plots=True, verbose=True):
-    mode = normalize_mode(mode)
-    method_keys = method_keys or list(runners.keys())
-    log_msg(f"{unit_label} | generate batch start: mode={mode}, seed={seed}", verbose)
-    t0 = time.perf_counter()
-    batch = generate_benchmark_batch(bank, M_bank, cfg=cfg, mode=mode, random_state=seed, batch_id=f"{mode}_{unit_label}")
-    log_msg(f"{unit_label} | generate batch done in {time.perf_counter() - t0:.2f}s: {batch_progress_summary(batch)}", verbose)
-    ref_mask = ref_mask_from_benchmark(batch, full_reference=True)
-    method_results, timing_rows = {}, []
-    for j, key in enumerate(method_keys, 1):
-        log_msg(f"{unit_label} | method {j}/{len(method_keys)} queued: {METHOD_LABELS.get(key, key)}", verbose)
-        RUN_method_timed(key, runners[key], batch, ref_mask, method_results, timing_rows, unit_label=unit_label, verbose=verbose)
-    timing = pd.DataFrame(timing_rows)
-    record = {"unit_label": unit_label, "batch": batch, "method_results": method_results, "timing": timing}
-    if save_dir is not None:
-        save_dir = ensure_dir(save_dir)
-        ref_mask.astype(int).to_csv(save_dir / "ref_mask.tsv", sep="\t")
-        log_msg(f"{unit_label} | saving unit outputs: {save_dir}", verbose)
-        save_benchmark_outputs(batch, method_results, save_dir, timing=timing, make_plots=make_plots)
-    return record
-
-
-
 
 
 # ============================================================================
@@ -1314,51 +983,6 @@ DEFAULT_PLOT_META = [
     "depth_bin", "active_bin", "active_bin_actual", "compo_alpha", "noise_bin", "ref_label",
     "cancer_type", "reference_scheme", "method", "method_label", "n_samples",
 ]
-
-
-def apply_ai_style(font_size=6.5):
-    """Matplotlib defaults that survive direct placement into an A4 Illustrator file.
-
-    The figure dimensions are kept in physical inches; save PDFs without bbox_inches='tight'
-    if exact panel dimensions matter. Type-42 embedding keeps text editable in Illustrator.
-    """
-    plt.rcParams.update({
-        "font.family": "sans-serif",
-        "font.sans-serif": ["Arial", "Helvetica", "Liberation Sans", "DejaVu Sans"],
-        "font.size": float(font_size),
-        "axes.labelsize": float(font_size),
-        "axes.titlesize": float(font_size) + 0.5,
-        "xtick.labelsize": float(font_size) - 0.5,
-        "ytick.labelsize": float(font_size) - 0.5,
-        "legend.fontsize": float(font_size) - 0.5,
-        "axes.linewidth": 0.55,
-        "xtick.major.width": 0.55,
-        "ytick.major.width": 0.55,
-        "xtick.major.size": 2.5,
-        "ytick.major.size": 2.5,
-        "lines.linewidth": 0.70,
-        "patch.linewidth": 0.55,
-        "pdf.fonttype": 42,
-        "ps.fonttype": 42,
-        "svg.fonttype": "none",
-        "savefig.transparent": False,
-    })
-
-
-
-
-def new_a4_canvas(orientation="portrait", nrows=3, ncols=2, **kwargs):
-    """Exact A4 canvas for assembling multiple rebuttal panels without later scaling."""
-    size = A4_PORTRAIT_IN if str(orientation).lower().startswith("p") else A4_LANDSCAPE_IN
-    return plt.subplots(int(nrows), int(ncols), figsize=size, constrained_layout=True, **kwargs)
-
-
-def save_ai_figure(fig, path, dpi=600):
-    """Save while preserving the figure's exact physical dimensions."""
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(path, dpi=dpi, bbox_inches=None)
-    return path
 
 
 def natural_sort_key(value):
@@ -1453,13 +1077,13 @@ def plot_grouped_method_boxplot(summary_all, ax, condition_col, metric="composit
     if condition_order is None:
         condition_order = resolve_condition_order(df, cond_cols) if natural_sort else list(dict.fromkeys(df["__condition__"].dropna()))
     condition_order = list(condition_order)
-    method_order = list(method_order or [m for m in METHOD_ORDER if m in set(df["method"])])
+    method_order = list(method_order or [m for m in s04_util.METHOD_ORDER if m in set(df["method"])])
     if not condition_order or not method_order:
         return {"positions": [], "labels": [], "data": []}
 
-    method_colors = METHOD_COLORS if method_colors is None else method_colors
+    method_colors = s04_util.METHOD_COLORS if method_colors is None else method_colors
     cycle = plt.rcParams["axes.prop_cycle"].by_key().get("color", [f"C{i}" for i in range(10)])
-    mcolors = {m: method_colors.get(m, method_colors.get(METHOD_LABELS.get(m, m), cycle[j % len(cycle)])) for j, m in enumerate(method_order)}
+    mcolors = {m: method_colors.get(m, method_colors.get(s04_util.METHOD_LABELS.get(m, m), cycle[j % len(cycle)])) for j, m in enumerate(method_order)}
     ccolors = {c: (condition_colors or {}).get(c, cycle[j % len(cycle)]) for j, c in enumerate(condition_order)}
 
     x_axis = str(x_axis).lower()
@@ -1490,9 +1114,9 @@ def plot_grouped_method_boxplot(summary_all, ax, condition_col, metric="composit
                 boxprops={"edgecolor": "#222222", "linewidth": 0.55},
             )
             bp["boxes"][0].set_facecolor(color)
-            positions.append(pos); data.append(vals); labels.append(METHOD_LABELS.get(method, method))
+            positions.append(pos); data.append(vals); labels.append(s04_util.METHOD_LABELS.get(method, method))
 
-    ticklabels = [_format_condition_key(x) for x in majors] if x_axis == "condition" else [METHOD_LABELS.get(x, x) for x in majors]
+    ticklabels = [_format_condition_key(x) for x in majors] if x_axis == "condition" else [s04_util.METHOD_LABELS.get(x, x) for x in majors]
     ax.set_xticks(centers, ticklabels)
     _set_xtick_rotation(ax, xtick_rotation)
     default_xlabel = " × ".join(c.replace("_bin", "").replace("_", " ").title() for c in cond_cols) if x_axis == "condition" else "Method"
@@ -1502,7 +1126,7 @@ def plot_grouped_method_boxplot(summary_all, ax, condition_col, metric="composit
         ax.set_ylim(*ylim)
     if legend:
         if x_axis == "condition":
-            handles = [patches.Patch(facecolor=mcolors[m], edgecolor="#222222", linewidth=0.45, label=METHOD_LABELS.get(m, m)) for m in method_order]
+            handles = [patches.Patch(facecolor=mcolors[m], edgecolor="#222222", linewidth=0.45, label=s04_util.METHOD_LABELS.get(m, m)) for m in method_order]
         else:
             handles = [patches.Patch(facecolor=ccolors[c], edgecolor="#222222", linewidth=0.45, label=_format_condition_key(c).replace("\n", " | ")) for c in condition_order]
         lk = {"frameon": False, "ncol": min(4, len(handles)), "loc": "best", "handlelength": 1.0, "columnspacing": 0.8, "handletextpad": 0.35}
@@ -1527,7 +1151,7 @@ def plot_method_metric_heatmap(summary_all, ax, condition_col, metric="compositi
         raise KeyError(f"metric not found: {metric}")
     df["__condition__"] = _tuple_key_frame(df, cols)
     condition_order = list(condition_order or resolve_condition_order(df, cols))
-    method_order = list(method_order or [m for m in METHOD_ORDER if m in set(df["method"])])
+    method_order = list(method_order or [m for m in s04_util.METHOD_ORDER if m in set(df["method"])])
     mat = df.pivot_table(index="method", columns="__condition__", values=metric, aggfunc=aggfunc)
     mat = mat.reindex(index=method_order, columns=condition_order)
     vals = mat.to_numpy(float)
@@ -1535,7 +1159,7 @@ def plot_method_metric_heatmap(summary_all, ax, condition_col, metric="compositi
                    vmin=None if vlim is None else vlim[0], vmax=None if vlim is None else vlim[1])
     ax.set_xticks(range(len(condition_order)), [_format_condition_key(x) for x in condition_order])
     _set_xtick_rotation(ax, xtick_rotation)
-    ax.set_yticks(range(len(method_order)), [METHOD_LABELS.get(m, m) for m in method_order])
+    ax.set_yticks(range(len(method_order)), [s04_util.METHOD_LABELS.get(m, m) for m in method_order])
     ax.set_xlabel(" × ".join(c.replace("_bin", "").replace("_", " ").title() for c in cols) if xlabel is None else xlabel)
     ax.set_ylabel(ylabel)
     if annotate:
@@ -1571,10 +1195,10 @@ def plot_grouped_method_violin(metrics_all, ax, condition_col, metric="compositi
     if condition_order is None:
         condition_order = resolve_condition_order(df, cond_cols) if natural_sort else list(dict.fromkeys(df["__condition__"].dropna()))
     condition_order = list(condition_order)
-    method_order = list(method_order or [m for m in METHOD_ORDER if m in set(df["method"])])
-    method_colors = METHOD_COLORS if method_colors is None else method_colors
+    method_order = list(method_order or [m for m in s04_util.METHOD_ORDER if m in set(df["method"])])
+    method_colors = s04_util.METHOD_COLORS if method_colors is None else method_colors
     cycle = plt.rcParams["axes.prop_cycle"].by_key().get("color", [f"C{i}" for i in range(10)])
-    colors = {m: method_colors.get(m, method_colors.get(METHOD_LABELS.get(m, m), cycle[j % len(cycle)])) for j, m in enumerate(method_order)}
+    colors = {m: method_colors.get(m, method_colors.get(s04_util.METHOD_LABELS.get(m, m), cycle[j % len(cycle)])) for j, m in enumerate(method_order)}
     split_cols = [] if split is None else _condition_cols(split)
     if len(split_cols) > 1:
         raise ValueError("split accepts one column with exactly two levels")
@@ -1618,7 +1242,7 @@ def plot_grouped_method_violin(metrics_all, ax, condition_col, metric="compositi
     if ylim is not None:
         ax.set_ylim(*ylim)
     if legend:
-        mh = [patches.Patch(facecolor=colors[m], edgecolor="#222222", linewidth=0.45, label=METHOD_LABELS.get(m, m)) for m in method_order]
+        mh = [patches.Patch(facecolor=colors[m], edgecolor="#222222", linewidth=0.45, label=s04_util.METHOD_LABELS.get(m, m)) for m in method_order]
         lk = {"frameon": False, "ncol": min(4, len(mh)), "loc": "upper left", "handlelength": 1.0, "columnspacing": 0.8, "handletextpad": 0.35}
         if legend_kwargs:
             lk.update(legend_kwargs)
@@ -1791,7 +1415,7 @@ def augment_saved_metrics(metrics, result_dir, include_oracle=True, include_diag
         if isinstance(O, pd.DataFrame):
             O_bool = O.reindex(index=Y.index, columns=Y.columns, fill_value=False).astype(bool)
         for method in out["method"].dropna().astype(str).unique():
-            pred_path = result_dir / f"{method}__pred_compo.tsv"
+            pred_path = result_dir / f"{method_file(method)}__pred_compo.tsv"
             if not pred_path.exists():
                 continue
             try:
@@ -1818,7 +1442,7 @@ def augment_saved_metrics(metrics, result_dir, include_oracle=True, include_diag
             # simulations should instead use paired_collapsed_mse, because Y_pair_OOD_mask
             # fixes the exact held-out target coordinate across the two variants.
             if O_bool is not None:
-                ood_path = result_dir / f"{method}__pred_ood.tsv"
+                ood_path = result_dir / f"{method_file(method)}__pred_ood.tsv"
                 pred_ood = pd.Series(0.0, index=Y.index)
                 if ood_path.exists():
                     try:
@@ -2115,7 +1739,7 @@ def summarize_binary_tradeoff(summary_all, condition_col="depth_bin", filters=No
     df = df.copy()
     df["__condition__"] = _tuple_key_frame(df, cols)
     if method_order is None:
-        method_order = [m for m in METHOD_ORDER if m in set(df["method"])]
+        method_order = [m for m in s04_util.METHOD_ORDER if m in set(df["method"])]
     recs = []
     for method in method_order:
         sub = df[df["method"].eq(method)]
@@ -2135,7 +1759,7 @@ def summarize_binary_tradeoff(summary_all, condition_col="depth_bin", filters=No
             else:
                 x_err = float(np.nanstd(x, ddof=1)) if len(x) > 1 else 0.0
                 y_err = float(np.nanstd(y, ddof=1)) if len(y) > 1 else 0.0
-            row = {"method": method, "method_label": METHOD_LABELS.get(method, method), "condition": cond,
+            row = {"method": method, "method_label": s04_util.METHOD_LABELS.get(method, method), "condition": cond,
                    "n": int(min(len(x), len(y))), x_metric: x_mean, y_metric: y_mean,
                    f"{x_metric}_err": x_err, f"{y_metric}_err": y_err,
                    "derived_F1": float(_f1_from_precision_recall(y_mean, x_mean))}
@@ -2175,10 +1799,10 @@ def plot_binary_precision_recall(summary_all, ax, condition_col="depth_bin", fil
     if condition_order is None:
         condition_order = resolve_condition_order(_apply_filters(summary_all.copy(), filters), cols)
     condition_order = list(condition_order)
-    method_order = list(method_order or [m for m in METHOD_ORDER if m in set(tab["method"])])
-    method_colors = METHOD_COLORS if method_colors is None else method_colors
+    method_order = list(method_order or [m for m in s04_util.METHOD_ORDER if m in set(tab["method"])])
+    method_colors = s04_util.METHOD_COLORS if method_colors is None else method_colors
     cycle = plt.rcParams["axes.prop_cycle"].by_key().get("color", [f"C{i}" for i in range(10)])
-    mcolors = {m: method_colors.get(m, method_colors.get(METHOD_LABELS.get(m, m), cycle[j % len(cycle)])) for j, m in enumerate(method_order)}
+    mcolors = {m: method_colors.get(m, method_colors.get(s04_util.METHOD_LABELS.get(m, m), cycle[j % len(cycle)])) for j, m in enumerate(method_order)}
     default_markers = ["o", "s", "^", "D", "v", "P", "X", "*"]
     cond_markers = {c: (condition_markers or {}).get(c, default_markers[j % len(default_markers)]) for j, c in enumerate(condition_order)}
 
@@ -2228,7 +1852,7 @@ def plot_binary_precision_recall(summary_all, ax, condition_col="depth_bin", fil
 
     if show_legend:
         mh = [Line2D([0], [0], color=mcolors[m], marker="o", lw=0.9, markersize=4.2,
-                     label=METHOD_LABELS.get(m, m)) for m in method_order if m in set(tab["method"])]
+                     label=s04_util.METHOD_LABELS.get(m, m)) for m in method_order if m in set(tab["method"])]
         ch = [Line2D([0], [0], color="#555555", marker=cond_markers[c], lw=0, markersize=4.2,
                      label=_format_condition_key(c).replace("\n", " | ")) for c in condition_order if c in set(tab["condition"])]
         lk = {"frameon": False, "loc": "lower left", "ncol": min(2, max(1, len(mh))), "handlelength": 1.2, "columnspacing": 0.8, "handletextpad": 0.35}
@@ -2264,7 +1888,7 @@ def reference_identifiability_check(reference: pd.DataFrame, model=None, model_p
     reference
         Rows=signatures, columns=SigFormer SBS96 contexts.
     model / model_path
-        Existing ``CLASS_wrapper_SigFormer`` instance or checkpoint path.  When
+        Existing ``s06_wrap.CLASS_wrapper_SigFormer`` instance or checkpoint path.  When
         neither is supplied the packaged default checkpoint is used.
     focus_signatures
         Optional signatures to simulate in addition to geometry-flagged ones.
@@ -2273,12 +1897,12 @@ def reference_identifiability_check(reference: pd.DataFrame, model=None, model_p
     -------
     dict with ``pairs``, ``recovery`` and ``sample_metrics`` DataFrames.
     """
-    R = data_v9.standardize_refsig(reference)
+    R = s02_data.standardize_refsig(reference)
     if R.index.duplicated().any():
         dup = R.index[R.index.duplicated()].astype(str).tolist()
         raise ValueError(f"reference contains duplicated signature names: {dup[:5]}")
 
-    C = data_v9.cosine_matrix(R.to_numpy(float))
+    C = s02_data.cosine_matrix(R.to_numpy(float))
     pair_rows = []
     for i, j in combinations(range(len(R)), 2):
         pair_rows.append({"signature_a": str(R.index[i]), "signature_b": str(R.index[j]),
@@ -2309,14 +1933,14 @@ def reference_identifiability_check(reference: pd.DataFrame, model=None, model_p
                                          "target_mae", "top1_accuracy_pure", "simulation_flag"])
         return {"pairs": pairs, "recovery": recovery, "sample_metrics": pd.DataFrame()}
 
-    M = data_v9.summarize_refsig(R)
+    M = s02_data.summarize_refsig(R)
     M["ref_type"], M["is_cosmic"], M["is_mock"] = "fundamental", True, False
     M["ref_index"] = np.arange(len(M))
     if model is None:
         if model_path is None:
             from .. import DEFAULT_MODEL_PATH
             model_path = DEFAULT_MODEL_PATH
-        model = CLASS_wrapper_SigFormer(str(model_path), device=None, refine=bool(refine))
+        model = s06_wrap.CLASS_wrapper_SigFormer(str(model_path), device=None, refine=bool(refine))
 
     sample_rows = []
     for k, target in enumerate(targets):

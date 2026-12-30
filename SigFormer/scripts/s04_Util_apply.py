@@ -26,14 +26,37 @@ import matplotlib.ticker as mticker
 from matplotlib.colors import to_hex, to_rgb, to_rgba
 from matplotlib.lines import Line2D
 from matplotlib.ticker import FuncFormatter
-from scipy.cluster.hierarchy import linkage, leaves_list, optimal_leaf_ordering, dendrogram
+from scipy.cluster.hierarchy import linkage, leaves_list, optimal_leaf_ordering
 from scipy.optimize import minimize
+from scipy.sparse.csgraph import minimum_spanning_tree, dijkstra
 from scipy.sparse import csr_matrix, eye, save_npz
 from scipy.spatial.distance import cdist, pdist, squareform
 from scipy.stats import spearmanr, wilcoxon
-from sklearn.metrics import adjusted_rand_score, normalized_mutual_info_score, silhouette_score
 from sklearn.metrics.pairwise import cosine_similarity
 from sklearn.neighbors import NearestNeighbors
+
+
+METHOD_ORDER = ["SgF_raw", "SgF", "Mus", "SPA", "sft", "sLS", "stl"]
+METHOD_LABELS = {"SgF_raw": "SigFormer raw",
+                     "SgF": "SigFormer",
+                     "Mus": "MuSiCal",
+                     "SPA": "SigProfilerAssignment",
+                     "sft": "sigfit",
+                     "sLS": "sigLASSO",
+                     "stl": "signature.tools.lib",}
+METHOD_COLORS = {
+    "PCAWG official": "#bdbdbd", "SigFormer_raw": "#9ecae1", "SigFormer raw": "#9ecae1", "SigFormer": "#6da6ce", "SigFormer_hard_0.01": "#4f7f9f",
+    "MuSiCal published": "#7f7f7f", "MuSiCal": "#ffac62", "MuSiCal refit": "#ffac62",
+    "SigProfilerAssignment": "#e47273", "SigProfiler": "#e47273", "sigfit": "#b4918a",
+    "sigLASSO": "#eda6d7", "SigLASSO": "#eda6d7", "signature.tools.lib": "#d3d46f", "sig.tool.lib": "#d3d46f",
+}
+
+
+INTEGER_INPUT_METHODS = {"SPA", "sft", "sLS", "stl"}
+COLUMN_TAG = {**{name: key for key, name in METHOD_LABELS.items()},
+              "SigFormer raw": "SgR", "PCAWG official": "PCA", "MuSiCal published": "MPP"}
+def filename(name):
+    return name.replace(" ", "_")
 
 
 EPS = 1e-12
@@ -45,82 +68,16 @@ VEC_context = [f"{x}-{y}" for x in "ACGT" for y in "ACGT"]
 VEC_sub_ctx = [f"{sub},{ctx}" for sub in VEC_substit for ctx in VEC_context]
 XTIC_3ntctx = [f"{ctx[4]}{ctx[0]}{ctx[6]}" for ctx in VEC_sub_ctx]
 
-def ensure_dir(path: Union[str, Path]) -> Path:
+def ensure_dir(path: str | Path | list[str | Path]) -> Path | list[Path]:
+    if isinstance(path, list):
+        return [ensure_dir(p) for p in path]
     path = Path(path)
     path.mkdir(parents=True, exist_ok=True)
     return path
-
-
+    
 # ============================================================================
 # Dataset inference / cache handling
 # ============================================================================
-def run_methods(df_3nt_raw, df_ref_sig, runners, cache_paths=None, df_refmask=None, chunk_size=500, method_names=None, save_cache=True, verbose=True):
-    """Load cached decompositions when available; otherwise run wrappers in sample chunks."""
-    cache_paths = {} if cache_paths is None else {k: Path(v) for k, v in cache_paths.items()}
-    method_names = {} if method_names is None else dict(method_names)
-    results, pending = {}, []
-    for tag, runner in runners.items():
-        name = method_names.get(tag, tag)
-        path = cache_paths.get(tag)
-        if path is not None and path.exists():
-            compo = pd.read_csv(path, sep="\t", index_col=0).reindex(df_3nt_raw.index).fillna(0.0).clip(lower=0.0)
-            if (compo.sum(axis=1) > 2).any():
-                compo = compo.div(compo.sum(axis=1).replace(0, np.nan), axis=0).fillna(0.0)
-            reference = df_ref_sig.reindex(compo.columns)
-            results[name] = {"tag": tag, "compo": compo, "recon": compo @ reference, "ood": (1 - compo.sum(axis=1)).clip(lower=0.0), "source": "cache"}
-            if verbose:
-                print(f"{tag:>8}:{name:<22} loaded cache {path}")
-        else:
-            print(f"{tag:>8}:{name:<22} needs to be run")
-            pending.append((tag, name, runner, path))
-    if not pending:
-        return results
-    pieces = {name: {"compo": [], "recon": [], "ood": [], "diagnostics": []} for _, name, _, _ in pending}
-    step = max(1, int(chunk_size or len(df_3nt_raw)))
-    for start in range(0, len(df_3nt_raw), step):
-        index = df_3nt_raw.index[start:start + step]
-        X = df_3nt_raw.loc[index]
-        mask = None if df_refmask is None else df_refmask.reindex(index=index, columns=df_ref_sig.index, fill_value=False)
-        if verbose:
-            print(f"inference chunk {start // step + 1}: samples {start + 1}-{start + len(index)} / {len(df_3nt_raw)}")
-        for tag, name, runner, _ in pending:
-            out = runner(X, df_ref_sig, mask)
-            if isinstance(out, dict):
-                compo, recon, ood = out.get("compo", out.get("composition")), out.get("recon"), out.get("ood")
-            else: compo, recon, ood = out[0], out[1], out[2] if len(out) > 2 else None
-            compo = compo.reindex(index=index, columns=df_ref_sig.index, fill_value=0.0)
-            recon = recon.reindex(index=index, columns=df_ref_sig.columns, fill_value=0.0)
-            if ood is None:
-                ood = pd.Series(0.0, index=index, name="OOD")
-            elif isinstance(ood, pd.DataFrame):
-                ood = ood.reindex(index=index, columns=["OOD"], fill_value=0.0)["OOD"]
-            else: ood = pd.Series(ood, index=index, name="OOD").reindex(index)
-            pieces[name]["compo"].append(compo)
-            pieces[name]["recon"].append(recon)
-            pieces[name]["ood"].append(ood)
-            diagnostics = getattr(runner, "last_diagnostics", None)
-            if isinstance(diagnostics, pd.DataFrame) and len(diagnostics):
-                pieces[name]["diagnostics"].append(diagnostics.copy())
-    for tag, name, _, path in pending:
-        compo = pd.concat(pieces[name]["compo"]).reindex(df_3nt_raw.index)
-        recon = pd.concat(pieces[name]["recon"]).reindex(df_3nt_raw.index)
-        ood = pd.concat(pieces[name]["ood"]).reindex(df_3nt_raw.index)
-        results[name] = {"tag": tag, "compo": compo, "recon": recon, "ood": ood, "source": "inference"}
-        if pieces[name]["diagnostics"]:
-            results[name]["diagnostics"] = pd.concat(pieces[name]["diagnostics"]).reindex(df_3nt_raw.index)
-        if save_cache and path is not None:
-            ensure_dir(path.parent)
-            compo.to_csv(path, sep="\t")
-    return results
-
-def _as_np(a) -> np.ndarray:
-    """Convert a Series/DataFrame/array-like to a finite float numpy array."""
-    if isinstance(a, (pd.DataFrame, pd.Series)):
-        a = a.to_numpy(dtype=float)
-    arr = np.asarray(a, dtype=float)
-    return np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
-
-
 def sum_scale(data, by=0, axis=None):
     """Normalize rows (default) or columns, preserving the established row/column semantics."""
     if axis is not None:
@@ -133,204 +90,86 @@ def sum_scale(data, by=0, axis=None):
         data = data.to_frame().T if by == 1 else data.to_frame()
     return data.div(data.sum(axis=1 - by), axis=by)
 
+def _align(a, b):
+    a = np.asarray(a, dtype=float).ravel()
+    b = np.asarray(b, dtype=float).ravel()
+    if a.shape != b.shape:
+        raise ValueError(f"Shape mismatch: {a.shape} vs {b.shape}")
+    return a, b
 
-def calc_sens(y_true, y_pred, thr_active: float = 0.01, eps: float = 1e-12) -> float:
-    """Sensitivity/recall for active components after thresholding."""
-    yt = _as_np(y_true).ravel() > thr_active
-    yp = _as_np(y_pred).ravel() > thr_active
-    tp = float(np.sum(yt & yp))
-    fn = float(np.sum(yt & ~yp))
-    return tp / max(tp + fn, eps)
+def calc_sens(y_true, y_pred, thr_active=0.01, eps=1e-12):
+    yt, yp = _align(y_true, y_pred)
+    yt, yp = yt > thr_active, yp > thr_active
+    tp = np.sum(yt & yp)
+    return float(tp / max(np.sum(yt), eps))
 
+def calc_spec(y_true, y_pred, thr_active=0.01, eps=1e-12):
+    yt, yp = _align(y_true, y_pred)
+    yt, yp = yt > thr_active, yp > thr_active
+    tn = np.sum(~yt & ~yp)
+    return float(tn / max(np.sum(~yt), eps))
 
-def calc_spec(y_true, y_pred, thr_active: float = 0.01, eps: float = 1e-12) -> float:
-    """Specificity for inactive components after thresholding."""
-    yt = _as_np(y_true).ravel() > thr_active
-    yp = _as_np(y_pred).ravel() > thr_active
-    tn = float(np.sum(~yt & ~yp))
-    fp = float(np.sum(~yt & yp))
-    return tn / max(tn + fp, eps)
+def calc___F1(y_true, y_pred, thr_active=0.01, eps=1e-12):
+    yt, yp = _align(y_true, y_pred)
+    yt, yp = yt > thr_active, yp > thr_active
+    tp = np.sum(yt & yp)
+    return float(2 * tp / max(np.sum(yt) + np.sum(yp), eps))
 
+def calc__mse(y_true, y_pred):
+    yt, yp = _align(y_true, y_pred)
+    return float(np.mean((yt - yp) ** 2))
 
-def calc___F1(y_true, y_pred, thr_active: float = 0.01, eps: float = 1e-12) -> float:
-    """F1 score for active/inactive component calls after thresholding."""
-    yt = _as_np(y_true).ravel() > thr_active
-    yp = _as_np(y_pred).ravel() > thr_active
-    tp = float(np.sum(yt & yp))
-    fp = float(np.sum(~yt & yp))
-    fn = float(np.sum(yt & ~yp))
-    precision = tp / max(tp + fp, eps)
-    recall = tp / max(tp + fn, eps)
-    return 2.0 * precision * recall / max(precision + recall, eps)
+def calc___R2(y_true, y_pred):
+    yt, yp = _align(y_true, y_pred)
+    return float(1 - np.sum((yt - yp)**2) / np.sum((yt - yt.mean())**2))
 
-
-def calc___R2(y_true, y_pred, eps: float = 1e-12) -> float:
-    """Coefficient of determination over flattened arrays."""
-    yt = _as_np(y_true).ravel()
-    yp = _as_np(y_pred).ravel()
-    if yt.size == 0:
-        return float("nan")
-    ss_res = float(np.sum((yt - yp) ** 2))
-    ss_tot = float(np.sum((yt - np.mean(yt)) ** 2))
-    if ss_tot < eps:
-        return 1.0 if ss_res < eps else 0.0
-    return 1.0 - ss_res / ss_tot
+def calc__cos(y_true, y_pred):
+    yt, yp = _align(y_true, y_pred)
+    return float(np.dot(yt, yp) / (np.linalg.norm(yt) * np.linalg.norm(yp)))
 
 
-def calc__cos(y_true, y_pred, eps: float = 1e-12) -> float:
-    """Cosine similarity over flattened arrays."""
-    yt = _as_np(y_true).ravel()
-    yp = _as_np(y_pred).ravel()
-    denom = float(np.linalg.norm(yt) * np.linalg.norm(yp))
-    if denom < eps:
-        return 1.0 if np.linalg.norm(yt - yp) < eps else 0.0
-    return float(np.dot(yt, yp) / denom)
-
-
-def _compute_metrics(y_true, y_pred, thr_active: float = 0.01) -> Dict[str, float]:
-    """Compute metrics with strict >0.01 active threshold by default."""
-    return {
-        "sensitivity": calc_sens(y_true, y_pred, thr_active=thr_active),
-        "specificity": calc_spec(y_true, y_pred, thr_active=thr_active),
-        "F1": calc___F1(y_true, y_pred, thr_active=thr_active),
-        "R2": calc___R2(y_true, y_pred),
-        "Cosine": calc__cos(y_true, y_pred),
-        "MSE": float(np.mean((_as_np(y_true).ravel() - _as_np(y_pred).ravel()) ** 2)),
-    }
-
-
-def plot_scatter_compo(df_true: pd.DataFrame,
-                       df_pred: pd.DataFrame,
-                       max_points: int = 8000, thr_active: float = 0.01,
-                       dot_color="#1976d2", dot_alpha=0.5, dot_sizes=5,
-                       title: str = "Composition scatterplot",
-                       fig: Optional[plt.Figure] = None, ax: Optional[plt.Axes] = None,
-) -> Tuple[plt.Figure, Dict[str, Dict[str, float]]]:
+def plot_scatter_compo(df_true, df_pred, max_points=8000, thr_active=0.01, dot_color="#1976d2", dot_alpha=0.5, dot_sizes=5, title="Composition scatterplot", fig=None, ax=None):
     df_pred = df_pred.reindex_like(df_true).fillna(0.0)
 
-    # Convert to dense matrices after alignment.
-    true_mat = df_true.to_numpy(dtype=float)
-    pred_mat = df_pred.to_numpy(dtype=float)
-    n_samples, n_sigs = true_mat.shape
+    true_vals = df_true.to_numpy(dtype=float).ravel()
+    pred_vals = df_pred.to_numpy(dtype=float).ravel()
 
-    # Flatten all sample-signature cells for a global metric block.
-    true_all = true_mat.ravel()
-    pred_all = pred_mat.ravel()
+    # Compute metrics on all cells before downsampling.
+    m_all = {"sensitivity": calc_sens(true_vals, pred_vals, thr_active=thr_active),
+             "specificity": calc_spec(true_vals, pred_vals, thr_active=thr_active),
+                      "F1": calc___F1(true_vals, pred_vals, thr_active=thr_active),
+                      "R2": calc___R2(true_vals, pred_vals),
+                  "Cosine": calc__cos(true_vals, pred_vals),
+                     "MSE": calc__mse(true_vals, pred_vals),}
 
-    metrics: Dict[str, Dict[str, float]] = {}
-    metrics["all"] = _compute_metrics(true_all, pred_all, thr_active)
+    # Downsample for plotting only.
+    if true_vals.size > max_points:
+        rng = np.random.default_rng(20260604)
+        idx = rng.choice(true_vals.size, size=max_points, replace=False)
+        true_vals, pred_vals = true_vals[idx], pred_vals[idx]
 
-    # Binary active/inactive labels are used only for FP/FN highlighting.
-    true_vals = true_all
-    pred_vals = pred_all
-    n_cells = true_vals.size
-    true_active = true_vals > thr_active
-    pred_active = pred_vals > thr_active
-    fp_mask = (~true_active) & pred_active
-    fn_mask = true_active & (~pred_active)
-    border_mask = fp_mask | fn_mask
+    # Highlight FP/FN using mismatched activity labels.
+    border_mask = (true_vals > thr_active) != (pred_vals > thr_active)
     normal_mask = ~border_mask
 
-    # Downsample points without biasing metrics. Metrics stay full-resolution.
-    if n_cells > max_points:
-        rng = np.random.default_rng(20260604)
-        idx = rng.choice(n_cells, size=max_points, replace=False)
-        true_vals_plot = true_vals[idx]
-        pred_vals_plot = pred_vals[idx]
-        border_mask_plot = border_mask[idx]
-        normal_mask_plot = normal_mask[idx]
-    else:
-        true_vals_plot = true_vals
-        pred_vals_plot = pred_vals
-        border_mask_plot = border_mask
-        normal_mask_plot = normal_mask
-
-    # Draw into caller-provided axes when available. This avoids tight_layout
-    # complaints when figures are assembled as grids.
-    created_fig = (fig is None) or (ax is None)
-    if created_fig:
-        fig, ax = plt.subplots(figsize=(7, 7), constrained_layout=True)
-    else:
-        fig = ax.figure
+    if fig is None or ax is None: fig, ax = plt.subplots(figsize=(7, 7), constrained_layout=True)
+    else:                         fig = ax.figure
 
     ax.plot([-0.05, 1.05], [-0.05, 1.05], "k--", lw=1, alpha=0.7)
-    ax.scatter(true_vals_plot[normal_mask_plot],
-               pred_vals_plot[normal_mask_plot],
-               c=dot_color, s=dot_sizes, alpha=dot_alpha, label="normal",)
+    ax.scatter(true_vals[normal_mask], pred_vals[normal_mask], c=dot_color, s=dot_sizes, alpha=dot_alpha, label="normal")
 
-    if bool(np.any(border_mask_plot)):
-        ax.scatter(true_vals_plot[border_mask_plot],
-                   pred_vals_plot[border_mask_plot],
-                   s=10, alpha=0.9, facecolors="none", edgecolors="darkred",
-                   linewidths=0.7, label="FP/FN",)
+    if np.any(border_mask):
+        ax.scatter(true_vals[border_mask], pred_vals[border_mask], s=10, alpha=0.9, facecolors="none", edgecolors="darkred", linewidths=0.7, label="FP/FN")
 
-    m_all = metrics["all"]
-    # Legend/text block format requested for benchmark readability:
-    # sens/spec/F1, Cos/R2, MSE. Metrics are computed on all cells; plotting
-    # may be downsampled, because apparently pixels are finite even when ambition is not.
-    txt = (f"sens/spec/F1\n"
-           f"{m_all['sensitivity']:.3f}/{m_all['specificity']:.3f}/{m_all['F1']:.3f}\n"
-           f"Cos/R2\n"
-           f"{m_all['Cosine']:.3f}/{m_all['R2']:.3f}\n"
-           f"MSE\n"
-           f"{m_all['MSE']:.3e}")
-    ax.text(0.02, 0.98, txt, transform=ax.transAxes, va="top", ha="left", fontsize=9,
-            bbox=dict(boxstyle="round", facecolor="white", alpha=0.75),)
-    ax.set(title=title,
-           xlim=(-0.05, 1.05), xlabel="true composition",
-           ylim=(-0.05, 1.05), ylabel="pred composition",)
+    txt = f"sens/spec/F1\n{m_all['sensitivity']:.3f}/{m_all['specificity']:.3f}/{m_all['F1']:.3f}\n"
+    txt += f"Cos/R2\n{m_all['Cosine']:.3f}/{m_all['R2']:.3f}\n"
+    txt += f"MSE\n{m_all['MSE']:.3e}"
+
+    ax.text(0.02, 0.98, txt, transform=ax.transAxes, va="top", ha="left", fontsize=9, bbox=dict(boxstyle="round", facecolor="white", alpha=0.75))
+    ax.set(title=title, xlim=(-0.05, 1.05), xlabel="true composition", ylim=(-0.05, 1.05), ylabel="pred composition")
     ax.set_aspect("equal", adjustable="box")
-    return fig, metrics
 
-
-# SBS96 plotting utilities
-def stack_inputs(*args):
-    # 找到所有有列名的对象的列名集合
-    colnames = [tuple(x.columns) if isinstance(x, pd.DataFrame) else
-                tuple(x.index) if isinstance(x, pd.Series) and not isinstance(x.index, pd.RangeIndex) else None
-                for x in args]
-    # 过滤掉None，只看有名对象
-    colnames = [c for c in colnames if c is not None]
-    unified_cols = list(colnames[0]) if colnames and all(c == colnames[0] for c in colnames) else None
-    if colnames and unified_cols is None:
-        raise ValueError("Not all named inputs have identical colnames.")
-
-    processed, index = [], []
-    for i, x in enumerate(args):
-        if isinstance(x, pd.DataFrame):
-            processed.append(x.copy())
-            index.extend(x.index)
-        else:
-            # Series
-            if isinstance(x, pd.Series) and not isinstance(x.index, pd.RangeIndex):
-                df1 = pd.DataFrame([x.values], columns=x.index)
-            else:
-                arr = np.asarray(x)
-                if unified_cols:
-                    if len(arr) != len(unified_cols):
-                        raise ValueError("Input length does not match colnames length.")
-                    df1 = pd.DataFrame([arr], columns=unified_cols)
-                else:
-                    df1 = pd.DataFrame([arr])
-            processed.append(df1)
-            name = getattr(x, 'name', None)
-            index.append(name if name is not None else f"row{len(index)}")
-    df = pd.concat(processed, ignore_index=True)
-    if len(index) == len(df):
-        df.index = index
-    return df
-
-
-def CALC_cos_sim(*args):
-    """计算所有输入行之间的cosine similarity，返回DataFrame"""
-    df = stack_inputs(*args)
-    if df.shape[0] < 2:
-        raise ValueError("至少需要两行")
-
-    mat = cosine_similarity(df.values)
-    res = pd.DataFrame(mat, index=df.index, columns=df.index)
-    return res
-
+    return fig, {"all": m_all}
 
 def _nice_tick_step(ymax, n_ticks=6):
     ymax = float(ymax) if np.isfinite(ymax) else 1.0
@@ -339,14 +178,10 @@ def _nice_tick_step(ymax, n_ticks=6):
     raw = ymax / max(n_ticks, 1)
     exp = np.floor(np.log10(raw))
     base = raw / (10 ** exp)
-    if base <= 1:
-        nice = 1
-    elif base <= 2:
-        nice = 2
-    elif base <= 5:
-        nice = 5
-    else:
-        nice = 10
+    if   base <= 1: nice = 1
+    elif base <= 2: nice = 2
+    elif base <= 5: nice = 5
+    else:           nice = 10
     return nice * (10 ** exp)
 
 
@@ -383,20 +218,15 @@ def _format_3nt_tick_value(y, digit=3):
     return f"{y:.{digit}f}".rstrip("0").rstrip(".")
 
 
-def _decorate_3nt_axis(
-    ax,
-    maxy,
-    title,
-    mode_numb,
-    plusminus=False,
-    abs_ytick=False,
-    maxy_minus=None,
-    yscale="linear",
-    symlog_linthresh=None,
-    symlog_linscale=1.0,
-    symlog_base=10,
-    tick_inverse=None,
-):
+def _decorate_3nt_axis(ax, maxy, title, mode_numb,
+                       plusminus=False,
+                       abs_ytick=False,
+                       maxy_minus=None,
+                       yscale="linear",
+                       symlog_linthresh=None,
+                       symlog_linscale=1.0,
+                       symlog_base=10,
+                       tick_inverse=None,):
     maxy = max(float(maxy), 1e-12)
     maxy_minus = maxy if maxy_minus is None else max(float(maxy_minus), 1e-12)
     yscale = (yscale or "linear").lower()
@@ -526,15 +356,7 @@ def PLOT_3nt_patterns(df_3nt, sample=None, title="3nt_profile", mode_numb="count
         if maxy is None:
             maxy = (values + errors.fillna(0)).max()
         symlog_ref_values.extend([values.values, errors.fillna(0).values])
-        ax.bar(
-            x,
-            values,
-            color=COLORS_plot,
-            edgecolor="none",
-            yerr=errors if error_bar else None,
-            capsize=2 if error_bar else 0,
-            linewidth=0.7,
-        )
+        ax.bar(x, values, color=COLORS_plot, edgecolor="none", yerr=errors if error_bar else None, capsize=2 if error_bar else 0, linewidth=0.7,)
 
     elif mode_plot == "split":
         n_group = df_plt.shape[0]
@@ -546,16 +368,7 @@ def PLOT_3nt_patterns(df_3nt, sample=None, title="3nt_profile", mode_numb="count
 
         for j, idx in enumerate(df_plt.index):
             hatch = hatch_list[j % len(hatch_list)]
-            ax.bar(
-                x + offsets[j],
-                df_plt.loc[idx, :].values,
-                width=width * 0.95,
-                color=COLORS_plot,
-                edgecolor="black" if hatch else "none",
-                linewidth=0.25 if hatch else 0,
-                hatch=hatch,
-                label=str(idx),
-            )
+            ax.bar(x + offsets[j], df_plt.loc[idx, :].values, width=width * 0.95, color=COLORS_plot, edgecolor="black" if hatch else "none", linewidth=0.25 if hatch else 0, hatch=hatch, label=str(idx),)
 
         if legend:
             handles = [patches.Patch(facecolor="white", edgecolor="black", hatch=hatch_list[j % len(hatch_list)], label=str(idx))
@@ -605,20 +418,10 @@ def PLOT_3nt_patterns(df_3nt, sample=None, title="3nt_profile", mode_numb="count
     if yscale == "symlog" and symlog_linthresh is None:
         symlog_linthresh = _auto_symlog_linthresh(np.concatenate([np.ravel(v) for v in symlog_ref_values]), mode_numb=mode_numb)
 
-    _decorate_3nt_axis(
-        ax,
-        maxy=maxy,
-        title=title,
-        mode_numb=mode_numb,
-        plusminus=plusminus,
-        abs_ytick=plusminus,
-        maxy_minus=axis_maxy_minus,
-        yscale=yscale,
-        symlog_linthresh=symlog_linthresh,
-        symlog_linscale=symlog_linscale,
-        symlog_base=symlog_base,
-        tick_inverse=tick_inverse,
-    )
+    _decorate_3nt_axis(ax, maxy=maxy, title=title, mode_numb=mode_numb, 
+                       plusminus=plusminus, abs_ytick=plusminus, maxy_minus=axis_maxy_minus, yscale=yscale, 
+                       symlog_linthresh=symlog_linthresh, symlog_linscale=symlog_linscale, symlog_base=symlog_base, 
+                       tick_inverse=tick_inverse,)
 
     ax._yz_3nt_plot_meta = {
         "mode_plot": mode_plot,
@@ -804,16 +607,12 @@ def plot_recon_violin(cosine_results, method_order, method_colors, ax=None, figs
 ### UMAP
 ##############################################################################################################################
 
-
-
 def _seed_everything(seed: int | None):
     if seed is None:
         return
     seed = int(seed)
     random.seed(seed)
     np.random.seed(seed)
-
-
 
 def _intersect_indices(dfs: Sequence[pd.DataFrame]) -> pd.Index:
     idx = None
@@ -825,23 +624,16 @@ def _intersect_indices(dfs: Sequence[pd.DataFrame]) -> pd.Index:
         raise ValueError("No valid dataframe provided.")
     return idx.sort_values()
 
+def _assign_categorical_column(df, idx, key, values):
+    s = pd.Series([f"C{int(v)}" for v in values], index=idx)
 
-
-def _assign_categorical_column(
-    df: pd.DataFrame, idx: pd.Index, key: str, values: np.ndarray, *, as_string_with_prefix: str = "C"
-) -> None:
-    s = pd.Series([f"{as_string_with_prefix}{int(v)}" for v in values], index=idx, name=key)
     if key in df.columns and isinstance(df[key].dtype, CategoricalDtype):
-        exist_cats = df[key].cat.categories.astype(str)
-        new_cats = pd.Index(pd.unique(s)).astype(str)
-        union_cats = exist_cats.union(new_cats)
-        df[key] = df[key].cat.set_categories(union_cats)
-        df.loc[idx, key] = pd.Categorical(s, categories=union_cats)
+        cats = df[key].cat.categories.astype(str).union(s.unique())
+        df[key] = df[key].cat.set_categories(cats)
+        df.loc[idx, key] = pd.Categorical(s, categories=cats)
     else:
-        df.loc[idx, key] = s.astype(object)
+        df.loc[idx, key] = s
         df[key] = df[key].astype("category")
-
-
 
 def _pdist_probability_metric(df: pd.DataFrame, metric: str) -> np.ndarray:
     if df.min().min() < 0:
@@ -865,8 +657,6 @@ def _pdist_probability_metric(df: pd.DataFrame, metric: str) -> np.ndarray:
                 out[i, j] = out[j, i] = wasserstein_distance(X[i], X[j])
         return out
     raise ValueError(f"Unsupported probability metric: {metric}")
-
-
 
 def compute_pairwise_distance(df_data: pd.DataFrame, df_feats=None, *, metric="cosine",
                               preprocess=None, combine="concat", weights=None, dtype="float32") -> Tuple[np.ndarray, pd.Index]:
@@ -953,20 +743,13 @@ def build_knn_graph(dist: np.ndarray, n_neighbors: int = 25, include_self: bool 
     dmat = dmat.tocsr()
     return conn, dmat
 
-
-
 def run_umap(dist: np.ndarray, df_anno: pd.DataFrame, *, used_index=None, n_neighbors=25,
              min_dist=0.1, spread=1.0, init="spectral", max_iter=None, random_state=None,
              tag: str = "default"):
-    try:
-        import umap as umap_learn
-    except ImportError as exc:
-        raise ImportError("run_umap requires umap-learn") from exc
-    reducer = umap_learn.UMAP(
-        n_neighbors=n_neighbors, min_dist=min_dist, spread=spread,
-        metric="precomputed", init=init, n_epochs=max_iter,
-        random_state=random_state, verbose=False,
-    )
+    import umap as umap_learn
+    reducer = umap_learn.UMAP(n_neighbors=n_neighbors, min_dist=min_dist, spread=spread,
+                              metric="precomputed", init=init, n_epochs=max_iter,
+                              random_state=random_state, verbose=False,)
     coords = reducer.fit_transform(dist)
     if used_index is None:
         used_index = df_anno.index
@@ -974,17 +757,11 @@ def run_umap(dist: np.ndarray, df_anno: pd.DataFrame, *, used_index=None, n_neig
     df_anno.loc[used_index, f"UMAP_{tag}_2"] = coords[:, 1]
     return coords, reducer
 
-
-
 def run_leiden(conn_graph: csr_matrix, *, resolution=1.0, tag="default",
                df_anno=None, used_index=None, random_state=None) -> np.ndarray:
-    try:
-        import igraph as ig
-        import leidenalg
-    except ImportError as exc:
-        raise ImportError("run_leiden requires python-igraph and leidenalg") from exc
     _seed_everything(random_state)
     sources, targets = conn_graph.nonzero()
+    import igraph as ig, leidenalg
     graph = ig.Graph(n=conn_graph.shape[0], edges=list(zip(sources.tolist(), targets.tolist())), directed=False)
     kwargs = {"resolution_parameter": resolution}
     try:
@@ -1004,7 +781,7 @@ def run_leiden(conn_graph: csr_matrix, *, resolution=1.0, tag="default",
     if df_anno is not None:
         if used_index is None:
             used_index = df_anno.index
-        _assign_categorical_column(df_anno, used_index, key, labels, as_string_with_prefix="C")
+        _assign_categorical_column(df_anno, used_index, key, labels)
     return labels
 
 
@@ -1098,6 +875,7 @@ def geometry_metrics(raw_profile, DICT_res, k=35, max_pairs=200000, random_state
                              median_active_signatures=np.nan, median_effective_signatures=np.nan))
             continue
 
+        # Distances condition on known mass. Count active signatures before rescaling, preserving OOC.
         raw = sum_scale(raw_frame.loc[common])
         exposure = sum_scale(exposure.loc[common])
         raw_sqrt = np.sqrt(raw.to_numpy(float))
@@ -1131,21 +909,11 @@ def geometry_metrics(raw_profile, DICT_res, k=35, max_pairs=200000, random_state
             method=method, n_samples=len(common), pairwise_spearman=float(rho),
             knn_jaccard=float(np.mean(jaccard)),
             hellinger_neighbor_distance=float(np.mean(raw_neighbor_distance)),
-            median_active_signatures=float((exposure > 0.01).sum(axis=1).median()),
+            median_active_signatures=float((sig_frame.loc[common] > 0.01).sum(axis=1).median()),
             median_effective_signatures=float(np.median(
                 1.0 / np.maximum((exposure * exposure).sum(axis=1), EPS))),
         ))
     return pd.DataFrame(rows).set_index("method")
-
-
-def dataframe_fingerprint(frame, digits=12):
-    """Stable SHA256 fingerprint for labels plus rounded numeric contents."""
-    frame = frame.copy()
-    payload = ["\x1f".join(map(str, frame.index)), "\x1f".join(map(str, frame.columns))]
-    numeric = frame.apply(pd.to_numeric, errors="coerce").to_numpy(float)
-    payload.append(np.round(numeric, int(digits)).tobytes().hex())
-    return hashlib.sha256("\x1e".join(payload).encode("utf-8")).hexdigest()
-
 
 
 
@@ -1171,7 +939,6 @@ def run_umap_representation(frame, metadata, tag, output_dir, params, reference_
     params = dict(params)
     params.setdefault("init", "random")
     result = umap_pipeline(data, local_meta, tag=tag, **params)
-    result["input_fingerprint"] = dataframe_fingerprint(data)
     xcol, ycol = f"UMAP_{tag}_1", f"UMAP_{tag}_2"
     coords = local_meta[[xcol, ycol]].to_numpy(float)
     aligned = coords.copy()
@@ -1196,20 +963,20 @@ def run_umap_representation(frame, metadata, tag, output_dir, params, reference_
     leiden_cols = [c for c in local_meta.columns if c.startswith(f"Leiden_{tag}_")]
     for col in leiden_cols:
         metadata.loc[index, col] = local_meta[col].astype(str)
+    stem = filename({v: k for k, v in COLUMN_TAG.items()}.get(tag, METHOD_LABELS.get(tag, tag)))
     pd.DataFrame(coords, index=index, columns=[xcol, ycol]).assign(
         **{f"UMAP_{tag}_aligned_1": aligned[:, 0], f"UMAP_{tag}_aligned_2": aligned[:, 1]}
-    ).to_csv(output_dir / f"UMAP_{tag}.tsv", sep="\t")
-    save_npz(output_dir / f"KNN_{tag}.npz", result["knn_connectivity"])
-    save_npz(output_dir / f"KNN_distance_{tag}.npz", result["knn_distance"])
+    ).to_csv(output_dir / f"UMAP_{stem}.tsv", sep="\t")
+    save_npz(output_dir / f"KNN_{stem}.npz", result["knn_connectivity"])
+    save_npz(output_dir / f"KNN_distance_{stem}.npz", result["knn_distance"])
     return result
 
 
 def plot_umap_grid(metadata, panels, color_values, categorical=True, palette=None,
                    point_size=5, legend_max=35, panel_size=4,
-                   title=None, rasterized=False):
+                   title=None, rasterized=False, ncols=4):
     """Plot square UMAP panels using coordinates already computed in metadata."""
     n_panels = len(panels)
-    ncols = 4 if n_panels >= 8 else 3
     nrows = math.ceil(n_panels / ncols)
     fig, axes = plt.subplots(nrows, ncols, figsize=(ncols*panel_size, nrows*panel_size),
                              constrained_layout=True, subplot_kw={"box_aspect": 1})
@@ -1255,7 +1022,8 @@ def plot_umap_grid(metadata, panels, color_values, categorical=True, palette=Non
         if len(order) > legend_max:
             handles.append(Line2D([0], [0], marker="o", linestyle="", markerfacecolor="white",
                                   markeredgecolor="grey", label=f"... +{len(order) - legend_max}", markersize=5))
-        fig.legend(handles=handles, loc="center left", bbox_to_anchor=(1.005, 0.5), frameon=False, fontsize=7)
+        fig.get_layout_engine().set(rect=(0, 0, 0.89, 1))
+        fig.legend(handles=handles, loc="center left", bbox_to_anchor=(0.89, 0.5), frameon=False, fontsize=7)
     elif scatter is not None:
         colorbar = fig.colorbar(scatter, ax=axes[:n_panels].tolist(), fraction=0.018, pad=0.01,
                                 label=values.name or "compo")
@@ -1299,8 +1067,7 @@ def plot_cluster_dotplot(ax, res, locs, methods=ANALYSIS_NAMES, min_sample_frac=
 
     for name in methods:
         Y = _composition_from_obj(res.get(name, {}))
-        if Y is None:
-            continue
+        if Y is None: continue
         Y = Y.reindex(locs).dropna(how="all").fillna(0.0)
         active = Y > min_weight
         for sig in Y.columns:
@@ -1367,12 +1134,11 @@ def plot_cluster_dotplot(ax, res, locs, methods=ANALYSIS_NAMES, min_sample_frac=
     mass_rows = []
     for name in methods:
         Y = _composition_from_obj(res.get(name, {}))
-        if Y is None:
-            continue
+        if Y is None: continue
         Y = Y.reindex(locs).dropna(how="all").fillna(0.0)
         denom_mass = Y.sum(axis=1).replace(0, np.nan)
         mass_rows.append(dict(method=name, n=len(Y), displayed_mass=float((Y.reindex(columns=sigs, fill_value=0).sum(axis=1)/denom_mass).mean())))
-    display(pd.DataFrame(mass_rows).T)
+    print(pd.DataFrame(mass_rows).T)
     return df
 
 
@@ -1608,14 +1374,12 @@ def plot_cluster_stackbar(axes, res, M, locs, methods=ANALYSIS_NAMES, min_sample
         print(f"Stackbar signatures pass filter={len(sigs)} | natural order:", sigs)
         print("Stackbar signatures avg desc:", [(k, round(float(v), 4)) for k, v in sig_avg.items()])
 
-    meta = {
-        "sigs": sigs,
-        "sig_avg_desc": sig_avg,
-        "shown_order": order,
-        "full_order": full,
-        "order_info": info,
-        "sig_colors": {s: colors[s] for s in sigs if s in colors},
-    }
+    meta = {"sigs": sigs,
+    "sig_avg_desc": sig_avg,
+     "shown_order": order,
+      "full_order": full,
+      "order_info": info,
+      "sig_colors": {s: colors[s] for s in sigs if s in colors},}
     return meta
 
 
@@ -1637,29 +1401,8 @@ A4_TRIPLE_W = 180 * MM
 FS_TICK, FS_LABEL, FS_TITLE, FS_LEGEND = 5.5, 6.0, 6.5, 5.2
 POINT_SIZE, LINE_WIDTH = 6, 0.5
 
-METHOD_COLORS = {
-    "PCAWG official": "#bdbdbd", "SigFormer_raw": "#9ecae1", "SigFormer raw": "#9ecae1", "SigFormer": "#6da6ce", "SigFormer_hard_0.01": "#4f7f9f",
-    "MuSiCal published": "#7f7f7f", "MuSiCal": "#ffac62", "MuSiCal refit": "#ffac62",
-    "SigProfilerAssignment": "#e47273", "SigProfiler": "#e47273", "sigfit": "#b4918a",
-    "sigLASSO": "#eda6d7", "SigLASSO": "#eda6d7", "signature.tools.lib": "#d3d46f", "sig.tool.lib": "#d3d46f",
-}
 
-METHOD_SHORT = {"PCAWG official": "PCAWG",
-                "SigFormer_raw": "SigFormer raw",
-                "SigFormer raw": "SigFormer raw",
-                "SigFormer": "SigFormer",
-                "SigFormer_hard_0.01": "SigFormer hard",
-                "MuSiCal published": "MuSiCal pub.",
-                "MuSiCal": "MuSiCal",
-                "MuSiCal refit": "MuSiCal refit",
-                "SigProfilerAssignment": "SigProfilerAssignment",
-                "SigProfiler": "SigProfiler",
-                "sigfit": "sigfit",
-                "sigLASSO": "sigLASSO",
-                "SigLASSO": "SigLASSO",
-                "signature.tools.lib": "signature.tools.lib",
-                "sig.tool.lib": "sig.tool.lib",}
-
+METHOD_SHORT = {name: name for name in METHOD_COLORS}
 
 _safe_name = lambda text: text.replace(" ", "_").replace(".", "_")
 
@@ -1695,42 +1438,6 @@ def _train_nll(counts, q, mask):
     q = q / q.sum()
     return float(-np.sum(n[mask] * np.log(q)))
 
-
-def _fit_pool(counts, fixed, pool_profiles, pool_mass, mask=None, init=None):
-    """Optimize nonnegative pool weights while preserving total pool mass."""
-    pool_profiles = np.asarray(pool_profiles, float)
-    k = pool_profiles.shape[0]
-
-    if pool_mass <= EPS:
-        return np.zeros(k)
-    if k == 1:
-        return np.array([pool_mass])
-    if mask is None:
-        mask = np.ones(len(counts), bool)
-
-    if init is None or len(init) != k or np.sum(init) <= EPS:
-        init = np.full(k, pool_mass / k)
-    else:
-        init = np.clip(np.asarray(init, float), 0, None)
-        init = init / init.sum() * pool_mass
-
-    def objective(w):
-        return _train_nll(counts, fixed + w @ pool_profiles, mask)
-
-    kwargs = dict(
-        method="SLSQP",
-        bounds=[(0, pool_mass)] * k,
-        constraints={"type": "eq", "fun": lambda w: np.sum(w) - pool_mass},
-        options={"maxiter": 80, "ftol": 1e-9},
-    )
-    fit = minimize(objective, init, **kwargs)
-
-    if not fit.success or not np.isfinite(fit.fun):
-        kwargs["options"] = {"maxiter": 160, "ftol": 1e-9}
-        fit = minimize(objective, np.full(k, pool_mass / k), **kwargs)
-
-    w = np.clip(fit.x, 0, None)
-    return w / max(w.sum(), EPS) * pool_mass
 
 
 # ============================================================
@@ -1913,157 +1620,6 @@ def replacement_test(df_profile,
     return pd.DataFrame(rows).set_index("sample")
 
 
-def replacement_null_calibration(df_profile,
-                                 df_compo,
-                                 df_refseq,
-                                 sig_source,
-                                 sig_target,
-                                 n_null=64,
-                                 random_state=19970717,
-                                 presence_threshold=1e-4,
-                                 score_scale=1e6,
-):
-    """Empirical specificity control using random target sets with matched target dimensionality.
-
-    This is a calibration diagnostic, not a p-value. For samples in which the prespecified target
-    is originally absent, the same source-to-target optimization is repeated with random reference
-    signatures of the same target-set size. The returned percentile asks whether the prespecified
-    target produces a larger fit improvement than those candidate controls.
-    """
-    source, target = _as_list(sig_source), _as_list(sig_target)
-    ref = _normalize_ref(df_refseq)
-    rng = np.random.default_rng(random_state)
-
-    available = [s for s in ref.index if s not in set(source + target)]
-    if len(available) < len(target):
-        raise ValueError("Not enough reference signatures to construct matched null targets")
-
-    true_result = replacement_test(
-        df_profile,
-        df_compo,
-        ref,
-        source,
-        target,
-        presence_threshold=presence_threshold,
-        score_scale=score_scale,
-    )
-
-    null_sets = []
-    seen = set()
-    max_unique = int(math.comb(len(available), len(target))) if len(target) > 1 else len(available)
-    n_draw = min(int(n_null), max_unique)
-    while len(null_sets) < n_draw:
-        draw = tuple(sorted(rng.choice(available, size=len(target), replace=False).tolist()))
-        if draw not in seen:
-            seen.add(draw)
-            null_sets.append(draw)
-
-    null_results = []
-    for j, null_target in enumerate(null_sets):
-        z = replacement_test(
-            df_profile,
-            df_compo,
-            ref,
-            source,
-            list(null_target),
-            presence_threshold=presence_threshold,
-            score_scale=score_scale,
-        )
-        z = z[z["testable"] & ~z["present"]].copy()
-        z["null_id"] = j
-        z["null_target"] = "+".join(null_target)
-        null_results.append(z[["null_id", "null_target", "signed_deviance_gain", "x_composition"]])
-
-    null_long = pd.concat(null_results, names=["sample", "row"]) if null_results else pd.DataFrame()
-    if isinstance(null_long.index, pd.MultiIndex) and null_long.index.nlevels > 1:
-        null_long.index = null_long.index.get_level_values(0)
-
-    rows = []
-    for smp, tr in true_result.iterrows():
-        if not tr.get("testable", False) or tr.get("present", False):
-            continue
-        if len(null_long) == 0 or smp not in null_long.index:
-            continue
-        g = null_long.loc[[smp]] if isinstance(null_long.loc[smp], pd.DataFrame) else null_long.loc[[smp]]
-        null_improvement = -g["signed_deviance_gain"].to_numpy(float)
-        true_improvement = -float(tr["signed_deviance_gain"])
-        rows.append({
-            "sample": smp,
-            "true_target": "+".join(target),
-            "true_improvement": true_improvement,
-            "true_x_composition": float(tr["x_composition"]),
-            "null_n": len(null_improvement),
-            "null_median_improvement": float(np.median(null_improvement)),
-            "null_q95_improvement": float(np.quantile(null_improvement, 0.95)),
-            "specificity_percentile": float(np.mean(null_improvement <= true_improvement)),
-            "improvement_over_null_median": true_improvement - float(np.median(null_improvement)),
-        })
-
-    return true_result, null_long, pd.DataFrame(rows).set_index("sample") if rows else pd.DataFrame()
-
-
-# ============================================================
-# Specificity test
-# ============================================================
-def _fit_all_single_candidates(
-    counts,
-    fixed,
-    source_shape,
-    pool_mass,
-    candidate_profiles,
-    mask,
-    grid,
-):
-    """Fit one source-to-candidate transfer fraction for each candidate."""
-    f = grid[None, :, None]
-
-    q = fixed[None, None, :] + pool_mass * (
-        (1 - f) * source_shape[None, None, :]
-        + f * candidate_profiles[:, None, :]
-    )
-    q = np.clip(q, EPS, None)
-
-    n = np.asarray(counts, float)
-    q_train = q[:, :, mask]
-    q_train = q_train / q_train.sum(axis=2, keepdims=True)
-
-    loss = -np.sum(n[None, None, mask] * np.log(q_train), axis=2)
-    best = np.argmin(loss, axis=1)
-
-    return grid[best], q[np.arange(len(candidate_profiles)), best]
-
-
-def _fit_pair_candidate(
-    counts,
-    fixed,
-    source_shape,
-    pool_mass,
-    target_profiles,
-    mask,
-    pair_grid,
-):
-    """Fit two-dimensional transfer for SBS7c + SBS7d-like targets."""
-    f1, f2 = pair_grid[:, 0, None], pair_grid[:, 1, None]
-
-    q = fixed[None, :] + pool_mass * (
-        (1 - f1 - f2) * source_shape[None, :]
-        + f1 * target_profiles[0][None, :]
-        + f2 * target_profiles[1][None, :]
-    )
-    q = np.clip(q, EPS, None)
-
-    n = np.asarray(counts, float)
-    q_train = q[:, mask]
-    q_train = q_train / q_train.sum(axis=1, keepdims=True)
-
-    loss = -np.sum(n[None, mask] * np.log(q_train), axis=1)
-    j = int(np.argmin(loss))
-
-    return pair_grid[j], q[j]
-
-
-
-
 # ============================================================
 # Compact plotting utilities
 # ============================================================
@@ -2071,8 +1627,7 @@ def _nice_ticks(vmin, vmax, min_ticks=5, max_ticks=8):
     if not np.isfinite([vmin, vmax]).all() or vmax <= vmin:
         return np.array([vmin, vmax])
 
-    ideal = (vmax - vmin) / 6
-    center = int(np.floor(np.log10(ideal))) if ideal > 0 else 0
+    center = int(np.floor(np.log10((vmax - vmin) / 6)))
     choices = []
 
     for exp in range(center - 2, center + 3):
@@ -2080,29 +1635,14 @@ def _nice_ticks(vmin, vmax, min_ticks=5, max_ticks=8):
             step = base * 10.0 ** exp
             lo = np.floor(vmin / step) * step
             hi = np.ceil(vmax / step) * step
-            n = int(round((hi - lo) / step)) + 1
+            n  = round((hi - lo) / step) + 1
 
             if 1 < n < 1000:
-                penalty = (
-                    0
-                    if min_ticks <= n <= max_ticks
-                    else min(
-                        abs(n - min_ticks),
-                        abs(n - max_ticks),
-                    ) + 10
-                )
-                choices.append((
-                    penalty,
-                    abs(n - 6),
-                    step,
-                    lo + np.arange(n) * step,
-                ))
+                penalty = max(min_ticks - n, n - max_ticks, 0)
+                choices.append((penalty, abs(n - 6), step, lo, n))
 
-    return min(
-        choices,
-        key=lambda x: (x[0], x[1], x[2]),
-    )[3]
-
+    _, _, step, lo, n = min(choices)
+    return lo + np.arange(n) * step
 
 def _style_axis(ax):
     if hasattr(ax, "ax") and hasattr(ax, "outline"):
@@ -2110,13 +1650,7 @@ def _style_axis(ax):
         ax.set_label(ax.ax.get_ylabel(), fontsize=FS_LABEL)
         ax.outline.set_linewidth(0.45)
         return
-    ax.tick_params(
-        axis="both",
-        labelsize=FS_TICK,
-        width=0.45,
-        length=2.2,
-        pad=1.5,
-    )
+    ax.tick_params(axis="both", labelsize=FS_TICK, width=0.45, length=2.2, pad=1.5,)
     ax.xaxis.label.set_size(FS_LABEL)
     ax.yaxis.label.set_size(FS_LABEL)
     ax.title.set_size(FS_TITLE)
@@ -2125,9 +1659,6 @@ def _style_axis(ax):
 
     for spine in ax.spines.values():
         spine.set_linewidth(LINE_WIDTH)
-
-
-_style_colorbar = lambda cbar: _style_axis(cbar)
 
 
 def residual_cluster_summary(composition, residuals, metadata, cluster_col, tissue_col="tissue", background_sigs=("SBS1", "SBS5", "SBS40a"), no_split_clusters=("C8",), tissue_split_cutoff=0.60, distinct_cosine_cutoff=0.85, distinct_excess_cutoff=0.05, signature_label_cutoff=0.03, label_mode="compact"):
@@ -2197,26 +1728,17 @@ def residual_cluster_summary(composition, residuals, metadata, cluster_col, tiss
     return aggregate, similarity, pd.DataFrame(records), pd.Series(labels), pd.Index(ordered)
 
 
-def _savefig(fig, fig_path):
-    if fig_path:
-        fig.savefig(fig_path, bbox_inches="tight", pad_inches=0.02,)
-
 
 # ============================================================
 # Necessity plots
 # ============================================================
 def plot_replacement_scatter(results, title, fig_path=None, method_colors=METHOD_COLORS,):
-    frames = (
-        {"Result": results}
-        if isinstance(results, pd.DataFrame)
-        else results
-    )
+    frames = ({"Result": results}
+              if isinstance(results, pd.DataFrame)
+              else results)
     multiple = len(frames) > 1
 
-    fig, ax = plt.subplots(
-        figsize=PANEL_SCATTER,
-        constrained_layout=True,
-    )
+    fig, ax = plt.subplots(figsize=PANEL_SCATTER, constrained_layout=True,)
     all_x, all_y = [], []
 
     for method, df in frames.items():
@@ -2224,8 +1746,7 @@ def plot_replacement_scatter(results, title, fig_path=None, method_colors=METHOD
 
         for present, marker in [(True, "o"), (False, "X")]:
             g = z[z["present"].eq(present)]
-            if g.empty:
-                continue
+            if g.empty: continue
 
             color = (method_colors.get(method, "#7f7f7f")
                      if multiple
@@ -2245,11 +1766,9 @@ def plot_replacement_scatter(results, title, fig_path=None, method_colors=METHOD
     ax.axhline(0, color="0.55", ls="--", lw=0.7,)
 
     xmax = max(all_x) if all_x else 1
-    ymin, ymax = (
-        (min(all_y), max(all_y))
-        if all_y
-        else (-1, 1)
-    )
+    ymin, ymax = ((min(all_y), max(all_y))
+                  if all_y
+                  else (-1, 1))
     pad = max((ymax - ymin) * 0.05, 1e-9)
 
     # X-axis is never allowed to extend beyond 1.
@@ -2276,10 +1795,8 @@ def plot_replacement_scatter(results, title, fig_path=None, method_colors=METHOD
                   columnspacing=0.55,
                   borderaxespad=0.2,)
 
-    _savefig(fig, fig_path)
+    if fig_path is not None: fig.savefig(fig_path)
     return fig, ax
-
-
 
 
 def plot_optimized_vs_sigformer(method_results, df_sigformer, sig_target, title, fig_path=None,):
@@ -2290,9 +1807,7 @@ def plot_optimized_vs_sigformer(method_results, df_sigformer, sig_target, title,
                for method in method_results
                if method != "SigFormer"]
 
-    ncols = 3
-    nrows = math.ceil(len(methods) / ncols)
-
+    ncols,nrows = 3, math.ceil(len(methods) / 3)
     fig, axes = plt.subplots(nrows, ncols, figsize=(A4_TRIPLE_W, nrows * 48 * MM),
                              constrained_layout=True, squeeze=False,)
     stats = []
@@ -2302,11 +1817,9 @@ def plot_optimized_vs_sigformer(method_results, df_sigformer, sig_target, title,
         est = z["original_target"].where(z["present"], z["optimized_target"],)
 
         idx = sf.index.intersection(est.dropna().index)
-        x = sf.loc[idx].to_numpy()
+        x =  sf.loc[idx].to_numpy()
         y = est.loc[idx].to_numpy()
-
-        lim = max(np.max(x) if len(x) else 0,
-                  np.max(y) if len(y) else 0,) * 1.05 or 1
+        lim = max(x.max(), y.max()) * 1.05 or 1
 
         ax.scatter(x, y, s=POINT_SIZE,
                    alpha=0.8, c=METHOD_COLORS.get(method, "#7f7f7f"),
@@ -2321,30 +1834,21 @@ def plot_optimized_vs_sigformer(method_results, df_sigformer, sig_target, title,
         ax.set_yticks(_nice_ticks(0, lim, 3, 5))
         _style_axis(ax)
 
-        rho, p = (spearmanr(x, y)
-                  if len(x) > 2
-                  else (np.nan, np.nan))
         diff = y - x
-        pw = (wilcoxon(diff).pvalue
-              if len(diff) and np.any(np.abs(diff) > 0)
-              else np.nan)
-
+        rho, p = spearmanr(x, y)
         stats.append({"method": method,
-            "n": len(x),
-            "spearman_rho": rho,
-            "spearman_p": p,
-            "median_difference": (
-                np.median(diff) if len(diff) else np.nan
-            ),
-            "wilcoxon_p": pw,
-        })
+                           "n": len(x),
+                "spearman_rho": rho,
+                  "spearman_p": p,
+           "median_difference": np.median(diff),
+                  "wilcoxon_p":  wilcoxon(diff).pvalue,})
 
     for ax in axes.flat[len(methods):]:
         ax.axis("off")
 
     fig.suptitle(title, fontsize=7)
-    _savefig(fig, fig_path)
 
+    if fig_path is not None: fig.savefig(fig_path)
     return (fig, axes, pd.DataFrame(stats).set_index("method"),)
 
 

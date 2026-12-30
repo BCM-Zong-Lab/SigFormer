@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import os, shutil, subprocess, tempfile, time, uuid, hashlib, warnings, contextlib, shlex, math
 from pathlib import Path
-from typing import Dict, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -22,15 +21,14 @@ try:
     import musical
 except ImportError:
     musical = None
-from .s01_Core import SigFormerCore
+from . import s01_Core as s01_core
+
 try:
     from SigProfilerAssignment import Analyzer as Analyze
 except ImportError:
     Analyze = None
-from . import s04_Util_apply as SgF_util
+from . import s04_Util_apply as s04_util
 
-# None means: use the conda environment that launched Python.
-R_env = None
 
 
 def ensure_ref_mask(df_refmask, index, columns):
@@ -43,7 +41,7 @@ def ckpt_epoch_number(path):
     return int(path.stem.rsplit("_", 1)[-1])
 
 
-def reconstruct_from_compo(df_compo: pd.DataFrame, df_ref_sig: pd.DataFrame) -> pd.DataFrame:
+def reconstruct_from_compo(df_compo, df_ref_sig):
     vals = df_compo.reindex(columns=df_ref_sig.index, fill_value=0.0).to_numpy(float) @ df_ref_sig.to_numpy(float)
     return pd.DataFrame(vals, index=df_compo.index.copy(), columns=df_ref_sig.columns.copy())
 
@@ -51,11 +49,11 @@ def reconstruct_from_compo(df_compo: pd.DataFrame, df_ref_sig: pd.DataFrame) -> 
 class CLASS_wrapper_MuSiCal:
     """Callable wrapper around ``musical.refit.refit``."""
 
-    def __init__(self, method: str = "likelihood_bidirectional", thresh: float = 0.001):
+    def __init__(self, method="likelihood_bidirectional", thresh=0.001):
         self.config = dict(method=method, thresh=thresh)
 
-    def __call__(self, df_3nt_raw: pd.DataFrame, df_ref_sig: pd.DataFrame,
-                 df_refmask: Optional[pd.DataFrame] = None) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    def __call__(self, df_3nt_raw, df_ref_sig,
+                 df_refmask=None):
 
 
         if musical is None:
@@ -69,7 +67,7 @@ class CLASS_wrapper_MuSiCal:
                 mask[:] = True
             idx_ref = df_ref_sig.index[mask]
             df_i, _ = musical.refit.refit(df_3nt_raw.loc[idx_smp].T, df_ref_sig.loc[idx_ref].T, **self.config)
-            df_i = SgF_util.sum_scale(df_i.T).reindex(index=idx_smp, columns=idx_ref, fill_value=0.0)
+            df_i = s04_util.sum_scale(df_i.T).reindex(index=idx_smp, columns=idx_ref, fill_value=0.0)
             df_compo.loc[idx_smp, idx_ref] = df_i
         return df_compo, reconstruct_from_compo(df_compo, df_ref_sig)
 
@@ -77,12 +75,12 @@ class CLASS_wrapper_MuSiCal:
 class CLASS_wrapper_SigFormer:
     """Checkpoint wrapper. Calling the wrapper returns refined SigFormer by default; ``predict_raw`` exposes raw output."""
 
-    def __init__(self, PATH_model: str, epoch=None, device=None, simplex="softmax", strict=False, refine=True, refinement_kwargs=None):
-        if torch is None or SigFormerCore is None:
+    def __init__(self, model_path, epoch=None, device=None, simplex="softmax", strict=False, refine=True, refinement_kwargs=None):
+        if torch is None or s01_core.SigFormerCore is None:
             raise ImportError("torch and s01_Core are required for SigFormer wrapper")
-        self.PATH_model = Path(PATH_model)
+        self.model_path = Path(model_path)
         self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
-        self.ckpt = torch.load(self.PATH_model, map_location="cpu") if self.PATH_model else {}
+        self.ckpt = torch.load(self.model_path, map_location="cpu") if self.model_path else {}
         self.args = self.ckpt.get("args", {}) if isinstance(self.ckpt, dict) else {}
         self.simplex = self.args.get("simplex", simplex)
         self.epoch = 0
@@ -100,7 +98,7 @@ class CLASS_wrapper_SigFormer:
             residual_init="zero_sample_depth",
             ood_lg_bias_init=float(self.args.get("residual_logit_bias_init", -2.0)),
         )
-        self.model = SigFormerCore(**self.cfg).to(self.device)
+        self.model = s01_core.SigFormerCore(**self.cfg).to(self.device)
         state = self.ckpt.get("model_state", self.ckpt) if self.ckpt else {}
         state = {k.replace("module.", "", 1): v for k, v in state.items() if torch.is_tensor(v)}
         if state:
@@ -114,7 +112,7 @@ class CLASS_wrapper_SigFormer:
         self.last_diagnostics = pd.DataFrame()
         self._raw_cache_input = None
         self._raw_cache = None
-        print({"pretrained": bool(state), "ckpt": str(self.PATH_model) if self.PATH_model else None,
+        print({"pretrained": bool(state), "ckpt": str(self.model_path) if self.model_path else None,
                ### "epoch": self.epoch, 
                "simplex": self.simplex, "d_model": self.cfg["d_model"],
                "n_heads": self.cfg["n_heads"],
@@ -163,9 +161,9 @@ class CLASS_wrapper_SigFormer:
 class CLASS_wrapper_SigProfilerAssignment:
     """Callable wrapper around ``SigProfilerAssignment.Analyzer.cosmic_fit``."""
 
-    def __init__(self, PATH_tmp=None, hg_ver="GRCh38", cos_ver=3.4, **kwargs):
-        self._auto_PATH_tmp = PATH_tmp is None
-        self.PATH_tmp = Path(PATH_tmp or f"./tmp_sigprofiler_assignment/SPA_{uuid.uuid4().hex[:12]}")
+    def __init__(self, work_dir=None, hg_ver="GRCh38", cos_ver=3.4, **kwargs):
+        self._auto_work_dir = work_dir is None
+        self.work_dir = Path(work_dir or f"./tmp_sigprofiler_assignment/SPA_{uuid.uuid4().hex[:12]}")
         self.hg_ver = hg_ver
         self.cos_ver = cos_ver
         self.SPA_3nt = [f"{m},{l}-{r}" for l in "ACGT" for m in ("C>A", "C>G", "C>T", "T>A", "T>C", "T>G") for r in "ACGT"]
@@ -217,8 +215,8 @@ class CLASS_wrapper_SigProfilerAssignment:
         safe_index = self._safe_sample_index(len(df_smp))
         df_smp.index = safe_index
         df_refmask.index = safe_index
-        self.PATH_tmp.mkdir(parents=True, exist_ok=True)
-        run_dir = Path(tempfile.mkdtemp(prefix="SPA_run_", dir=self.PATH_tmp))
+        self.work_dir.mkdir(parents=True, exist_ok=True)
+        run_dir = Path(tempfile.mkdtemp(prefix="SPA_run_", dir=self.work_dir))
         success = False
         try:
             df_compo = pd.DataFrame(0.0, index=df_smp.index, columns=df_ref.index)
@@ -230,25 +228,25 @@ class CLASS_wrapper_SigProfilerAssignment:
                 idx_ref = df_ref.index[mask.to_numpy()]
                 df_i = self._run_one(df_smp.loc[idx_smp], df_ref.loc[idx_ref], run_dir / f"group_{i:04d}")
                 df_compo.loc[idx_smp, idx_ref] = df_i.reindex(idx_smp, columns=idx_ref, fill_value=0.0)
-            df_compo = SgF_util.sum_scale(df_compo, axis=1)
+            df_compo = s04_util.sum_scale(df_compo, axis=1)
             df_compo.index = original_index
             success = True
             return df_compo, reconstruct_from_compo(df_compo, df_ref)
         finally:
             if success and not keep_tmp:
                 shutil.rmtree(run_dir, ignore_errors=True)
-                if self._auto_PATH_tmp:
-                    shutil.rmtree(self.PATH_tmp, ignore_errors=True)
+                if self._auto_work_dir:
+                    shutil.rmtree(self.work_dir, ignore_errors=True)
 
 
-def _hash_inputs(*dfs: pd.DataFrame) -> str:
+def _hash_inputs(*dfs):
 
     h = hashlib.md5()
     for df in dfs:
         h.update(pd.util.hash_pandas_object(df, index=True).values.tobytes())
     return h.hexdigest()
 
-def _r_bool(x: bool) -> str:
+def _r_bool(x):
     return "TRUE" if x else "FALSE"
 
 
@@ -453,7 +451,7 @@ class CLASS_wrapper_RBase:
     script_filename = "run_method.R"
     keep_ood = False
 
-    def __init__(self, conda_env: Optional[str] = R_env, work_dir: Optional[str] = None, fail_soft: bool = False):
+    def __init__(self, conda_env=None, work_dir=None, fail_soft=False):
         self.conda_env = conda_env or os.environ.get("CONDA_DEFAULT_ENV")
         self._auto_work_dir = work_dir is None
         self.work_dir = Path(work_dir or f"./tmp_{self.method_name}_{uuid.uuid4().hex[:10]}")
@@ -462,7 +460,7 @@ class CLASS_wrapper_RBase:
         self.output_dir = self.work_dir / "output"
         self.script_dir = self.work_dir / "scripts"
 
-    def script_body(self) -> str:
+    def script_body(self):
         raise NotImplementedError
 
     @staticmethod
@@ -502,7 +500,7 @@ class CLASS_wrapper_RBase:
         script_path = self._write_input(df_3nt_safe, df_ref_sig, df_refmask_safe)
 
         if not self.conda_env:
-            raise RuntimeError("R_env=None requires CONDA_DEFAULT_ENV to be set, or pass conda_env explicitly")
+            raise RuntimeError("conda_env=None requires CONDA_DEFAULT_ENV to be set, or pass conda_env explicitly")
         cmd_str = (
             "source $HOME/miniconda3/etc/profile.d/conda.sh"
             f" && conda activate {shlex.quote(str(self.conda_env))}"
@@ -574,7 +572,7 @@ class CLASS_wrapper_RBase:
         ood = ood.replace([np.inf, -np.inf], np.nan).fillna(0.0).clip(lower=0.0)
         ood.index = df_3nt_raw.index.copy()
         if not self.keep_ood:
-            compo = SgF_util.sum_scale(compo, axis=1)
+            compo = s04_util.sum_scale(compo, axis=1)
             ood.loc[:, "OOD"] = 0.0
         recon = reconstruct_from_compo(compo, df_ref_sig)
         runtime = pd.DataFrame([{"method": self.display_name, "n_samples": df_3nt_raw.shape[0], "seconds": time.perf_counter() - t0}])
@@ -585,14 +583,13 @@ class CLASS_wrapper_RBase:
 
 
 class CLASS_wrapper_sigfit(CLASS_wrapper_RBase):
-    method_name = "sft"
-    display_name = "sigfit"
+    method_name = display_name = s04_util.METHOD_LABELS["sft"]
     script_filename = "run_sigfit.R"
     keep_ood = False
 
-    def __init__(self, conda_env: Optional[str] = R_env, work_dir: Optional[str] = None, fail_soft: bool = False,
-                 iter: int = 1400, warmup: Optional[int] = None, chains: int = 3,
-                 cores: Optional[int] = 1, seed: int = 19970717):
+    def __init__(self, conda_env=None, work_dir=None, fail_soft=False,
+                 iter = 1400, warmup=None, chains = 3,
+                 cores = 1, seed = 19970717):
         super().__init__(conda_env=conda_env, work_dir=work_dir, fail_soft=fail_soft)
         self.iter = int(iter)
         self.warmup = int(warmup) if warmup is not None else self.iter // 2
@@ -600,7 +597,7 @@ class CLASS_wrapper_sigfit(CLASS_wrapper_RBase):
         self.cores = int(cores) if cores is not None else self.chains
         self.seed = int(seed)
 
-    def script_body(self) -> str:
+    def script_body(self):
         return f'''
 {R_SOURCE_COMMON}
 suppressPackageStartupMessages(library(sigfit))
@@ -617,20 +614,19 @@ fit_one <- function(counts, sig, sid) {{
                                 chains = {self.chains}, seed = {self.seed})
   sigfit::retrieve_pars(fit, par = "exposures")$mean
 }}
-run_per_sample(input_dir, output_dir, "sft", fit_one, keep_ood = FALSE)
+run_per_sample(input_dir, output_dir, "{self.display_name}", fit_one, keep_ood = FALSE)
 '''
 
 
 class CLASS_wrapper_SigLASSO(CLASS_wrapper_RBase):
-    method_name = "sLS"
-    display_name = "sigLASSO"
-    output_name = "SLS"
+    method_name = display_name = s04_util.METHOD_LABELS["sLS"]
+
     script_filename = "run_siglasso.R"
     keep_ood = True
 
-    def __init__(self, conda_env: Optional[str] = R_env, work_dir: Optional[str] = None, fail_soft: bool = False,
-                 conf: float = 0.1, adaptive: bool = True, gamma: float = 1, alpha_min: float = 400,
-                 iter_max=None, sd_multiplier: float = 1.0, elastic_net: bool = False, normalize: str = "none"):
+    def __init__(self, conda_env=None, work_dir=None, fail_soft=False,
+                 conf = 0.1, adaptive=True, gamma = 1, alpha_min = 400,
+                 iter_max=None, sd_multiplier = 1.0, elastic_net=False, normalize = "none"):
         super().__init__(conda_env=conda_env, work_dir=work_dir, fail_soft=fail_soft)
         self.conf = conf
         self.adaptive = adaptive
@@ -641,7 +637,7 @@ class CLASS_wrapper_SigLASSO(CLASS_wrapper_RBase):
         self.elastic_net = elastic_net
         self.normalize = normalize
 
-    def script_body(self) -> str:
+    def script_body(self):
         iter_max = "Inf" if self.iter_max is None else int(self.iter_max)
         return f'''
 {R_SOURCE_COMMON}
@@ -658,28 +654,27 @@ fit_one <- function(counts, sig, sid) {{
                      alpha_min = {float(self.alpha_min)}, iter_max = {iter_max}, sd_multiplier = {float(self.sd_multiplier)},
                      elastic_net = {_r_bool(self.elastic_net)}, plot = FALSE, normalize = "{self.normalize}")
 }}
-run_per_mask_group(input_dir, output_dir, "SLS", fit_one, keep_ood = TRUE)
+run_per_mask_group(input_dir, output_dir, "{self.display_name}", fit_one, keep_ood = TRUE)
 '''
 
 
 class CLASS_wrapper_sig_tool_lib(CLASS_wrapper_RBase):
-    method_name = "stl"
-    display_name = "signature.tools.lib"
-    output_name = "sig_tool_lib"
+    method_name = display_name = s04_util.METHOD_LABELS["stl"]
+
     script_filename = "run_sig_tool_lib.R"
     keep_ood = True
 
-    def __init__(self, conda_env: Optional[str] = R_env, work_dir: Optional[str] = None,
-                 nmuts_threshold: int = 300, pvalue_threshold: float = 0.15,
-                 pvalue_method: str = "normErrorSAD", nmuts_method: str = "residualSSD",
-                 fail_soft: bool = False):
+    def __init__(self, conda_env=None, work_dir=None,
+                 nmuts_threshold = 300, pvalue_threshold = 0.15,
+                 pvalue_method = "normErrorSAD", nmuts_method = "residualSSD",
+                 fail_soft=False):
         super().__init__(conda_env=conda_env, work_dir=work_dir, fail_soft=fail_soft)
         self.nmuts_threshold = int(nmuts_threshold)
         self.pvalue_threshold = float(pvalue_threshold)
         self.pvalue_method = str(pvalue_method)
         self.nmuts_method = str(nmuts_method)
 
-    def script_body(self) -> str:
+    def script_body(self):
         return f'''
 {R_SOURCE_COMMON}
 suppressPackageStartupMessages(library(signature.tools.lib))
@@ -716,7 +711,7 @@ run_stl <- function(input_dir, output_dir) {{
   dir.create(output_dir, showWarnings = FALSE, recursive = TRUE)
 
   d <- read_runner_input(input_dir)
-  out <- init_outputs(d$X, d$R, "sig_tool_lib")
+  out <- init_outputs(d$X, d$R, "{self.display_name}")
   keys <- apply(d$mask, 1, paste, collapse = "")
   t_all <- proc.time()[["elapsed"]]
 
@@ -764,7 +759,7 @@ run_stl <- function(input_dir, output_dir) {{
     }}
   }}
 
-  write_outputs(out, output_dir, "sig_tool_lib", nrow(d$X), proc.time()[["elapsed"]] - t_all)
+  write_outputs(out, output_dir, "{self.display_name}", nrow(d$X), proc.time()[["elapsed"]] - t_all)
 }}
 
 run_stl(input_dir, output_dir)
@@ -1056,3 +1051,123 @@ class CLASS_wrapper_linear_refinement:
         self.last_history = history
         self.last_diagnostics = pd.DataFrame(history).set_index("sample_id")
         return composition, reconstruction, ood
+
+
+def r_seconds(runner):
+    path = getattr(runner, "output_dir", None)
+    name = getattr(runner, "method_name", None)
+    if path is None or name is None:
+        return None
+    for suffix in ["__runtime.tsv", "__python_wall_runtime.tsv"]:
+        f = Path(path) / f"{name}{suffix}"
+        if f.exists():
+            df = pd.read_csv(f, sep="\t")
+            col = "seconds" if "seconds" in df.columns else df.columns[-1]
+            return float(df[col].iloc[0])
+    return None
+
+
+def standardize_method_result(out, sample_index=None, ref_index=None, context_index=None):
+    """Return one explicit result dictionary: composition, reconstruction and OOD mass."""
+    if isinstance(out, dict):
+        comp = out.get("compo", out.get("composition"))
+        recon, ood = out.get("recon"), out.get("ood")
+    elif isinstance(out, (tuple, list)) and len(out) >= 2:
+        comp, recon = out[:2]
+        ood = out[2] if len(out) > 2 else None
+    else:
+        raise ValueError(f"Unsupported method result: {type(out)}")
+    if comp is None or recon is None:
+        raise ValueError("A method result must contain composition and reconstruction")
+    comp, recon = comp.copy(), recon.copy()
+    if sample_index is not None:
+        comp = comp.reindex(index=sample_index, columns=ref_index, fill_value=0.0)
+        recon = recon.reindex(index=sample_index, columns=context_index, fill_value=0.0)
+    if ood is None:
+        ood = pd.DataFrame(0.0, index=comp.index, columns=["OOD"])
+    elif not isinstance(ood, pd.DataFrame):
+        ood = pd.Series(ood, index=comp.index, name="OOD").to_frame()
+    else:
+        ood = ood.copy().reindex(index=comp.index, columns=["OOD"], fill_value=0.0)
+    return {"compo": comp, "recon": recon, "ood": ood}
+
+
+def RUN_method_timed(key, runner, batch, ref_mask, method_results=None, timing_rows=None, label=None,
+                     unit_label=None, verbose=True):
+    """Run one method and store a standardized, visibly named result dictionary."""
+    label = label or s04_util.METHOD_LABELS.get(key, key)
+    n = int(batch["X_profl_data"].shape[0])
+    prefix = f"{unit_label} | " if unit_label else ""
+    t0 = time.perf_counter()
+    X_input = batch["X_count_data"] if key in s04_util.INTEGER_INPUT_METHODS else batch["X_profl_data"]
+    input_repr = "integer_counts" if key in s04_util.INTEGER_INPUT_METHODS else "mixed_count_or_profile"
+    out = standardize_method_result(runner(X_input, batch["R_refsigpool"], ref_mask),
+                                    X_input.index, batch["R_refsigpool"].index, X_input.columns)
+    wall = time.perf_counter() - t0
+    rt = r_seconds(runner)
+    sec = rt if rt is not None else wall
+    note = "method internal runtime" if rt is not None else "Python wall runtime"
+    row = {"method": key, "method_label": label, "wall_seconds": wall,
+           "inference_seconds": sec, "sec_per_1000_samples": sec / max(n, 1) * 1000,
+           "timer_note": note, "input_representation": input_repr}
+    if verbose: print(f"{prefix}{label} n={n}: {sec:.2f}s, {row['sec_per_1000_samples']:.2f}s / 1000 samples")
+    if method_results is not None:
+        method_results[key] = out
+    if timing_rows is not None:
+        timing_rows.append(row)
+    return out
+
+def run_methods(df_3nt_raw, df_ref_sig, runners, cache_paths=None, df_refmask=None, chunk_size=500, method_names=None, save_cache=True, verbose=True):
+    """Load cached decompositions when available; otherwise run wrappers in sample chunks."""
+    cache_paths = {} if cache_paths is None else {k: Path(v) for k, v in cache_paths.items()}
+    method_names = {} if method_names is None else dict(method_names)
+    results, pending = {}, []
+    for tag, runner in runners.items():
+        name = method_names.get(tag, tag)
+        path = cache_paths.get(tag)
+        if path is not None and path.exists():
+            compo = pd.read_csv(path, sep="\t", index_col=0)
+            if not compo.index.is_unique or not df_3nt_raw.index.isin(compo.index).all():
+                raise ValueError(f"Missing or duplicate samples in {path}")
+            compo = compo.loc[df_3nt_raw.index].fillna(0.0).clip(lower=0.0)
+            if (compo.sum(axis=1) > 2).any():
+                compo = compo.div(compo.sum(axis=1).replace(0, np.nan), axis=0).fillna(0.0)
+            reference = df_ref_sig.reindex(compo.columns)
+            results[name] = {"tag": tag, "compo": compo, "recon": compo @ reference, "ood": (1 - compo.sum(axis=1)).clip(lower=0.0), "source": "cache"}
+            if verbose:
+                print(f"{s04_util.METHOD_LABELS.get(name, name)} loaded cache {path}")
+        else:
+
+            pending.append((tag, name, runner, path))
+    if not pending:
+        return results
+    pieces = {name: {"compo": [], "recon": [], "ood": [], "diagnostics": []} for _, name, _, _ in pending}
+    step = max(1, int(chunk_size or len(df_3nt_raw)))
+    for start in range(0, len(df_3nt_raw), step):
+        index = df_3nt_raw.index[start:start + step]
+        X = df_3nt_raw.loc[index]
+        mask = None if df_refmask is None else df_refmask.reindex(index=index, columns=df_ref_sig.index, fill_value=False)
+        if verbose:
+            print(f"inference chunk {start // step + 1}: samples {start + 1}-{start + len(index)} / {len(df_3nt_raw)}")
+        for tag, name, runner, _ in pending:
+            batch = {"X_count_data": X, "X_profl_data": X, "R_refsigpool": df_ref_sig}
+            out = RUN_method_timed(tag, runner, batch, mask, label=s04_util.METHOD_LABELS.get(name, name), verbose=verbose)
+            compo, recon, ood = out["compo"], out["recon"], out["ood"]["OOD"]
+            pieces[name]["compo"].append(compo)
+            pieces[name]["recon"].append(recon)
+            pieces[name]["ood"].append(ood)
+            diagnostics = getattr(runner, "last_diagnostics", None)
+            if isinstance(diagnostics, pd.DataFrame) and len(diagnostics):
+                pieces[name]["diagnostics"].append(diagnostics.copy())
+    for tag, name, _, path in pending:
+        compo = pd.concat(pieces[name]["compo"]).reindex(df_3nt_raw.index)
+        recon = pd.concat(pieces[name]["recon"]).reindex(df_3nt_raw.index)
+        ood = pd.concat(pieces[name]["ood"]).reindex(df_3nt_raw.index)
+        results[name] = {"tag": tag, "compo": compo, "recon": recon, "ood": ood, "source": "inference"}
+        if pieces[name]["diagnostics"]:
+            results[name]["diagnostics"] = pd.concat(pieces[name]["diagnostics"]).reindex(df_3nt_raw.index)
+        if save_cache and path is not None:
+            s04_util.ensure_dir(path.parent)
+            compo.to_csv(path, sep="\t")
+    return results
+

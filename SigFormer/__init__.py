@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-__version__ = "8.3.0"
+__version__ = "8.5.0"
 PACKAGE_DIR = Path(__file__).resolve().parent
 RESOURCE_DIR = PACKAGE_DIR / "resource"
 DEFAULT_MODEL_PATH = RESOURCE_DIR / "sigformer_v9_epoch_1600.pt"

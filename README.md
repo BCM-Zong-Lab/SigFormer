@@ -4,94 +4,22 @@ SigFormer is a mutational-signature decomposition and analysis toolkit for SBS96
 
 ## Repository layout
 
-```text
-SigFormer/
-├── SigFormer/
-│   ├── scripts/
-│   │   ├── s01_Core.py          # Transformer model
-│   │   ├── s02_Data.py          # SBS96/reference/data utilities
-│   │   ├── s03_Util_train.py    # simulation + training utilities
-│   │   ├── s04_Util_apply.py    # application utilities
-│   │   ├── s05_Train.py         # training / fine-tuning entry point
-│   │   ├── s06_wrapper.py       # SigFormer + comparison-method interfaces
-│   │   ├── s07_bench_helper.py  # benchmark + reference-identifiability helpers
-│   │   └── s09_bench_cli.py     # benchmark CLI
-│   └── resource/                # local validation/model/reference resources
-├── notebooks_no_anndata/        # one-to-one pandas-only notebook mirror
-├── run_PCAWG/                   # demo to run PCAWG cohort
-├── run_normal/                  # demo to run normal cohort
-├── j00_data_generation_demo.ipynb
-├── j01_1_benchmark_main_Dirichlet.ipynb
-├── j01_2_benchmark_side_NB.ipynb
-├── j01_3_benchmark_side_logistic_normal.ipynb
-├── j01_4_benchmark_ext_Medo_SigFitTest.ipynb
-├── j01_5_benchmark_ext_Jiang_900_cancer.ipynb
-├── j02_demo_PCAWG.ipynb
-└── j03_demo_normal.ipynb
-```
+- `SigFormer/scripts/` contains the numbered model, simulation, training, analysis, wrapper and benchmark modules.
+- `SigFormer/resource/` contains the pretrained checkpoint, COSMIC v3.4 profiles and two cohort folders, `PCAWG/` and `normal/`. Each includes SBS96 counts, annotations, reference data, exposures and archived geometry.
+- Run the eight notebooks from the repository root.
 
 ## Installation
 
-### A. CPU-only inference and Python workflows
-
-CUDA, an NVIDIA driver, and GPU PyTorch are not required for pretrained inference.
+Use a fresh Python 3.12 environment. Cached cohort analyses do not require R. For GPU training, install a CUDA-compatible PyTorch build first.
 
 ```bash
-mamba create -n SgF_cpu -y -c pytorch -c conda-forge \
-    python=3.10 ipykernel jupyterlab pytorch=2.3 cpuonly \
-    numpy pandas scipy scikit-learn matplotlib
-
-conda activate SgF_cpu
-python -m ipykernel install --user --name py_SgF_cpu
-python -m pip install --no-deps -e ./
+python -m pip install -e ".[analysis]"
+python -m jupyter lab
 ```
 
-For UMAP/Leiden and the analysis notebooks:
+### Optional comparison methods
 
-```bash
-mamba install -y -c conda-forge umap-learn leidenalg python-igraph scikit-misc seaborn
-```
-
-For the root AnnData notebooks, additionally install:
-
-```bash
-mamba install -y -c conda-forge anndata
-```
-
-If AnnData is not wanted, use the same-named notebook under `notebooks_no_anndata/`.
-
-A minimal CPU check is:
-
-```bash
-python - <<'PY'
-import torch, SigFormer
-print("SigFormer:", SigFormer.__version__)
-print("torch:", torch.__version__)
-print("CUDA visible:", torch.cuda.is_available())
-print("model:", SigFormer.DEFAULT_MODEL_PATH)
-assert SigFormer.DEFAULT_MODEL_PATH.exists()
-PY
-```
-
-### B. GPU full-training environment
-
-If training a new model or finetuning the model is preferred, install pytorch with GPU:
-
-```bash
-mamba create -n SgF -y -c pytorch -c nvidia \
-    python=3.10 ipykernel pytorch-gpu=2.3 \
-    r-base=4.5.1 r-devtools r-remotes r-biocmanager r-rstan
-
-conda activate SgF
-python -m ipykernel install --user --name py_SgF
-mamba install -y pandas matplotlib leidenalg scikit-misc scikit-learn umap-learn seaborn anndata
-mamba install -y bioconda::sigprofilerassignment
-python -m pip install --no-deps -e ./
-```
-
-### C. Other comparison methods
-
-To use other methods, including: MuSiCal, SigProfilerAssignment, sigfit, sigLASSO, or signature.tools.lib, follow instructions below to install needed dependencies.
+Install these only to rerun comparisons. Install SigProfilerAssignment with pip and R with the remotes package before running the R commands.
 
 ```bash
 mamba install -y -c conda-forge -c bioconda \
@@ -116,19 +44,9 @@ python -m pip install --no-deps git+https://github.com/parklab/MuSiCal.git
 
 ## Simulated-data benchmarks
 
-`j00_data_generation_demo.ipynb` demonstrates the shared simulation machinery. The `j01_*` notebooks then cover the paired native simulator, independent NB/Gamma-Poisson simulator, independent logistic-normal/Gaussian simulator, external Medo/SigFitTest benchmark, and published900/three-reference benchmark.
+`j00_train_n_finetune_guide.ipynb` demonstrates the shared simulation machinery. The `j01_*` notebooks then cover the paired native simulator, independent NB/Gamma-Poisson simulator, independent logistic-normal/Gaussian simulator, external Medo/SigFitTest benchmark, and published900/three-reference benchmark.
 
-The command-line benchmark runner uses the same wrappers/helpers:
-
-```bash
-sigformer-benchmark \
-    --mode no_ood \
-    --depth-bin 1000-4000 \
-    --noise-bin 0.95-1.00 \
-    --compo-bin 1.0 \
-    --n-samples 12 \
-    --methods SgF_raw,SgF
-```
+The two external benchmarks (j01_4 and j01_5) clone SigFitTest and the Jiang benchmark on first use. They require Git and network access.
 
 The benchmark is designed in four modes:
 
@@ -150,7 +68,7 @@ Short tags are used only for compact internal identifiers such as UMAP columns. 
 | `sLS` | sigLASSO |
 | `stl` | signature.tools.lib |
 
-`R_env=None` resolves to the currently active Conda environment through `CONDA_DEFAULT_ENV`. Therefore, when Python is launched from `conda activate SgF`, `R_env=None` has the same effect as `R_env="SgF"`.
+`conda_env=None` resolves to the currently active Conda environment through `CONDA_DEFAULT_ENV`. Therefore, when Python is launched from `conda activate SgF`, `conda_env=None` has the same effect as `conda_env="SgF"`.
 
 ## PCAWG and normal-tissue manuscript workflows
 
@@ -160,7 +78,9 @@ Short tags are used only for compact internal identifiers such as UMAP columns. 
 USE_CACHE = True
 ```
 
-This loads the preserved inference outputs for speed. Setting `USE_CACHE = False` reruns the available methods through the original wrapper interfaces. The notebooks includes the manuscript reconstruction comparisons, UMAP/Leiden geometry, signature-composition dot/stacked plots, cohort-specific analyses, replacement tests, and residual analyses. 
+With `REPLAY = USE_CACHE`, both notebooks load exposures and the original coordinates and Leiden labels from `embedding.tsv`. PCAWG official and MuSiCal published use their own archived coordinates. Set `REPLAY = False` to refit geometry. Set both flags to False to rerun inference as well. Software versions and random seeds may change UMAP layouts and Leiden assignments.
+
+Outputs go to `run_PCAWG/` or `run_normal/`. Exposure tables and UMAP plots stay at the top level. Numbered subdirectories hold raw exports (`1_raw`), geometry (`2_UMAP`) and analyses under the selected grouping (`3_cluster_by_<group>`). Default Leiden resolutions are 2.0 for PCAWG and 1.2 for normal tissues.
 
 ## Pretrained inference on your own SBS96 dataset
 
@@ -169,14 +89,14 @@ Input counts are a pandas DataFrame with samples as rows and SBS96 contexts as c
 ```python
 import pandas as pd
 from SigFormer import DEFAULT_MODEL_PATH
-from SigFormer.scripts import s02_Data as data
-from SigFormer.scripts.s06_wrapper import CLASS_wrapper_SigFormer
+from SigFormer.scripts import s02_Data as s02_data
+from SigFormer.scripts import s06_wrapper as s06_wrap
 
 X = pd.read_csv("my_SBS96_counts.tsv", sep="\t", index_col=0)
 R = pd.read_csv("SigFormer/resource/r_COSMIC_v3.4_SBS_GRCh38.tsv", sep="\t", index_col=0)
-R = data.standardize_refsig(R)
+R = s02_data.standardize_refsig(R)
 
-model = CLASS_wrapper_SigFormer(str(DEFAULT_MODEL_PATH), device="cpu", simplex="softmax", refine=True)
+model = s06_wrap.CLASS_wrapper_SigFormer(str(DEFAULT_MODEL_PATH), device="cpu", simplex="softmax", refine=True)
 composition, reconstruction, ood = model(X, R)
 raw_composition, raw_reconstruction, raw_ood = model.predict_raw(X, R)
 ```
@@ -187,13 +107,13 @@ A new or de-novo signature can be nearly collinear with an existing signature ev
 
 ```python
 import pandas as pd
-from SigFormer.scripts import s02_Data as data
-from SigFormer.scripts import s07_bench_helper as bench
+from SigFormer.scripts import s02_Data as s02_data
+from SigFormer.scripts import s07_bench_helper as s07_bench
 
 R = pd.read_csv("my_custom_reference.tsv", sep="\t", index_col=0)
-R = data.standardize_refsig(R)
+R = s02_data.standardize_refsig(R)
 
-qc = bench.reference_identifiability_check(
+qc = s07_bench.reference_identifiability_check(
     R,
     focus_signatures=["my_deNovo_signature"],
     geometry_threshold=0.85,
@@ -214,51 +134,48 @@ Fine-tuning uses the same trainer and the same model class. Build a replacement 
 
 ```python
 import pandas as pd
-from SigFormer.scripts import s02_Data as data
+from SigFormer.scripts import s02_Data as s02_data
 
 R = pd.read_csv("SigFormer/resource/r_COSMIC_v3.4_SBS_GRCh38.tsv", sep="\t", index_col=0)
-R = data.standardize_refsig(R)
+R = s02_data.standardize_refsig(R)
 new_sig = pd.read_csv("my_deNovo_SBS96.tsv", sep="\t", index_col=0).iloc[0]
 R.loc["my_deNovo_signature"] = new_sig.reindex(R.columns).to_numpy(float)
-R = data.standardize_refsig(R)
+R = s02_data.standardize_refsig(R)
 R.to_csv("custom_reference.tsv", sep="\t")
 ```
 
-Then run a short continuation, for example 10 epochs:
+Use 3 warm-up, 37 steady and 10 cool-down epochs with the final random OOC settings. Compare held-out recovery before and after adaptation.
 
 ```bash
 python -m SigFormer.scripts.s05_Train \
-    --out_dir run_train/finetune_custom \
-    --device cuda \
-    --seed 19970717 \
-    --pretrained SigFormer/resource/sigformer_v9_epoch_1600.pt \
-    --reference_path /absolute/path/custom_reference.tsv \
-    --n_eps 10 \
-    --lr_base 5e-5 \
-    --lr_warm_ep 1 \
-    --lr_cool_ep 10 \
-    --save_every 5
+    --out_dir run_train/finetune_custom --device cuda --seed 19970717 \
+    --pretrained SigFormer/resource/sigformer_v9_epoch_1600.pt --reference_path custom_reference.tsv \
+    --n_eps 50 --n_bch 1000 --bch_size 64 --lr_base 5e-5 --lr_warm_ep 3 --lr_cool_ep 10 \
+    --ood_clean_ep 0 --ood_ramp_end_ep 1 --save_every 5 \
+    --n_mock 5000 --n_mock_leaveout 200 --n_cosmic_per_batch 50 --n_seen_denovo_per_batch 50 \
+    --basis_perturb_conc 2000 --basis_perturb_mix 0.02 --basis_perturb_mix_denovo 0.10 \
+    --pcOOD_cosmic_fraction 0.25 --ood_stable_rate 0.50 --ood_min_compo 0.05
 ```
 
 ## Training from scratch
 
-Training uses the same `s05_Train.py`. A fundamental reference can be supplied with `--reference_path`.
+The recorded run used COSMIC v3.5 GRCh38 (97 signatures). Download this additional file from [COSMIC](https://cancer.sanger.ac.uk/signatures/downloads/) to the path below. The bundled v3.4 profiles are for evaluation. The command reproduces the training settings. Exact checkpoint equality has not been verified.
 
 ```bash
 python -m SigFormer.scripts.s05_Train \
-    --out_dir run_train/custom_reference \
-    --device cuda \
-    --seed 19970717 \
-    --reference_path /absolute/path/custom_reference.tsv \
-    --n_eps 500 \
-    --n_bch 1000 \
-    --bch_size 64 \
-    --lr_base 4e-4
+    --out_dir run_train/pretrain --device cuda --seed 1340609446 \
+    --reference_path SigFormer/resource/COSMIC_v3.5_SBS_GRCh38.txt \
+    --n_eps 1600 --n_bch 2000 --bch_size 64 --lr_base 5e-4 --lr_warm_ep 5 --lr_cool_ep 1200 \
+    --model_d_model 128 --model_n_heads 8 --model_smp_n_lyr 1 --model_ref_n_lyr 3 \
+    --model_smp_ref_n_lyr 2 --simplex entmax --ood_clean_ep 80 --ood_ramp_end_ep 200 \
+    --n_mock 5000 --n_mock_leaveout 200 --n_cosmic_per_batch 50 --n_seen_denovo_per_batch 50 \
+    --basis_perturb_conc 2000 --basis_perturb_mix 0.02 --basis_perturb_mix_denovo 0.10 \
+    --pcOOD_cosmic_fraction 0.25 --ood_stable_rate 0.50 --ood_min_compo 0.05
 ```
-
-The reference file may use either the normal COSMIC-style SBS96 table or SigFormer's internal `signatures x 96 contexts` layout. `--reference_paths` accepts comma-separated references and merges signature rows while keeping the first occurrence of duplicate names.
-
 
 ## Data and licensing
 
-See `THIRD_PARTY_DATA.md` before publishing bundled COSMIC/reference/cohort/model resources. The root MIT license applies to SigFormer project source code; it does not override third-party data or model-training terms.
+The MIT license applies to project code. Check upstream redistribution terms before publishing the bundled data and derivatives.
+
+* Obtain [PCAWG SBS counts](https://www.synapse.org/Synapse:syn11726620) and [official exposures](https://www.synapse.org/Synapse:syn11738669) from Synapse and published MuSiCal inputs from [Jin et al., Supplementary Table 4](https://doi.org/10.1038/s41588-024-01659-0). The PCAWG notebook expects `df_exp_PCAWG_official.tsv`, `df_exp_MuSiCal_published.tsv`, `external_df_ref_COSMIC_v3.0_SBS_GRCh37.tsv` and `external_df_ref_MuSiCal_customized.tsv`.
+* Normal tissue sources and supplementary tables are [Machado](https://doi.org/10.1038/s41586-022-05072-7), [Nishimura](https://doi.org/10.1038/s41586-023-06333-9), [Lee-Six](https://doi.org/10.1038/s41586-019-1672-7), [Blokzijl](https://doi.org/10.1038/nature19768), [Kuijk](https://doi.org/10.1038/s41467-022-33663-5) and [Brunner](https://doi.org/10.1038/s41586-019-1670-9). The residual comparison requires `R_LeeSix_de_novo.tsv` with SBSD.

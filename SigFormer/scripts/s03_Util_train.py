@@ -23,7 +23,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from . import s02_Data as data_v9
+from . import s02_Data as s02_data
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 RESOURCE_DIR = SCRIPT_DIR.parent / "resource"
@@ -306,7 +306,7 @@ class curriculum:
         return self.cfg.lr_base * (0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * min(max(t, 0.0), 1.0))))
 
     def __call__(self, epoch: int) -> Dict[str, Any]:
-        cfg = copy.deepcopy(data_v9.DEFAULT_CONFIG_SINGLE)
+        cfg = copy.deepcopy(s02_data.DEFAULT_CONFIG_SINGLE)
         cfg["BSize"] = int(self.cfg.bch_size)
         cfg["pcOOD"] = float(self.ood_ratio(epoch))
         cfg["pcOOD_cosmic_fraction"] = float(self.cfg.pcOOD_cosmic_fraction)
@@ -348,7 +348,7 @@ def locate_default_cosmic() -> Path:
 def parse_cosmic_paths(args: argparse.Namespace) -> List[Path]:
     """Resolve the fundamental reference file(s), keeping v8.x CLI aliases.
 
-    ``--reference_path(s)`` is the preferred v8.3 spelling.  The historical
+    ``--reference_path(s)`` is the preferred spelling.  The historical
     ``--cosmic_path(s)`` names remain fully supported so existing run scripts
     continue to work unchanged.
     """
@@ -387,7 +387,7 @@ def eval_configs(eval_bch_size: int, quick: bool = False, ood_min_compo: float =
     for d in depth_bins:
         for n in noise_bins:
             for src in ood_sources:
-                cfg = copy.deepcopy(data_v9.DEFAULT_CONFIG_SINGLE)
+                cfg = copy.deepcopy(s02_data.DEFAULT_CONFIG_SINGLE)
                 cfg["BSize"] = int(eval_bch_size)
                 cfg["DEPTH"] = {d: 1}
                 cfg["NOISE"] = {n: {"0.85-0.90": 140, "0.90-0.95": 240, "0.95-1.00": 1800}[n]}

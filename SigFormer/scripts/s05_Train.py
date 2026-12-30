@@ -1,52 +1,30 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""
-s05_Train.py
-
-SigFormer training script.
-
-This file is the executable training entry point. The sections run top-to-bottom,
-and each training run snapshots the relevant source files into ``out_dir/0_scripts``
-for reproducibility.
-"""
-
 # ============================================================
 # library session
 # ============================================================
 
 from __future__ import annotations
 
-import argparse, contextlib, copy, datetime as dt, gc, hashlib, json, math, os, pickle, random, shutil, sys, subprocess, time
-from dataclasses import asdict, dataclass
-from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+import gc, copy, json, time, pickle, random
+import hashlib, argparse, contextlib
+
+import datetime as dt
+from   typing  import Any, Dict, List, Optional, Tuple
+from   pathlib import Path
+from   dataclasses import asdict
 
 import numpy as np
 import pandas as pd
-import matplotlib
 import matplotlib.pyplot as plt
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .s01_Core import SigFormerCore
-from . import s02_Data as data_v9
-from .s03_Util_train import (
-    ProgressMeter, StepTimer, curriculum, str2bool, current_stamp,
-    copy_run_sources, load_pickle, model_without_parallel,
-    model_parameter_summary, parse_cosmic_paths, eval_configs, ensure_dir, json_safe, format_seconds,
-    loss__mse, plot_learn_curve, print_log,
-)
-from .s04_Util_apply import (
-    calc___R2,
-    calc__cos,
-    plot_scatter_compo,
-    sum_scale,
-)
+from . import s01_Core as s01_core
+from . import s02_Data as s02_data
+from . import s03_Util_train as s03_train
+from . import s04_Util_apply as s04_util
 
-from datetime import datetime
-import random
 
 
 
@@ -82,19 +60,13 @@ def batch_to_tensors(batch: Dict[str, Any], device: torch.device, mode: str = "h
     y_ext = torch.cat([y_known, y_ood_mass.unsqueeze(1)], dim=1).contiguous()
     target_recon_known = torch.bmm(y_known.unsqueeze(1), R_batched).squeeze(1).contiguous()
     target_profile_full = torch.as_tensor(batch["X_profl_true"].to_numpy(dtype=np.float32), dtype=torch.float32, device=device).contiguous()
-    return {
-        "X": X,
-        "R": R,
-        "R_batched": R_batched,
-        "ref_mask": ref_mask,
-        "y_true": y_true,
-        "y_known": y_known,
-        "y_ext": y_ext,
-        "y_ood_mass": y_ood_mass,
-        "y_ood_mask": y_ood_mask,
-        "target_recon_known": target_recon_known,
-        "target_profile_full": target_profile_full,
-    }
+    return {"X": X, "R": R,
+            "R_batched": R_batched,
+            "ref_mask": ref_mask,
+            "y_true": y_true, "y_known": y_known, "y_ext": y_ext,
+            "y_ood_mass": y_ood_mass,   "y_ood_mask": y_ood_mask,
+            "target_recon_known": target_recon_known,
+            "target_profile_full": target_profile_full,}
 
 
 def known_composition_cell_mask(batch: Dict[str, Any], mode: str) -> pd.DataFrame:
@@ -133,7 +105,7 @@ def known_reconstruction_from_composition(df_compo: pd.DataFrame, R: pd.DataFram
     vals = df_compo.to_numpy(dtype=float) @ R_use.to_numpy(dtype=float)
     return pd.DataFrame(vals, index=df_compo.index.copy(), columns=R_use.columns.copy())
 
-def infer_batch(model: nn.Module, batch: Dict[str, Any], device: torch.device, mode: str, simplex: str = "softmax") -> Dict[str, Any]:
+def infer_batch(model, batch, device, mode, simplex="softmax"):
     """Run one batch through SigFormer and return tensors/dataframes."""
     tensors = batch_to_tensors(batch, device=device, mode=mode)
     with torch.no_grad():
@@ -150,7 +122,7 @@ def infer_batch(model: nn.Module, batch: Dict[str, Any], device: torch.device, m
     return {"pred_compo": df_pred, "recon": df_recon, "ood": df_ood, "tensors": tensors}
 
 
-def compute_losses_from_extra(extra: Dict[str, torch.Tensor], tensors: Dict[str, torch.Tensor], lmda_compo: float, lmda_recon: float, lmda_ood: float) -> Dict[str, torch.Tensor]:
+def compute_losses_from_extra(extra, tensors, lmda_compo, lmda_recon, lmda_ood):
     """Compute training loss components.
 
     Values stored in logs are raw components. Only ``loss_total`` applies lambda
@@ -161,17 +133,17 @@ def compute_losses_from_extra(extra: Dict[str, torch.Tensor], tensors: Dict[str,
     pred_ood = extra["ood_mass"]
     pred_ext = torch.cat([pred_known, pred_ood.unsqueeze(1)], dim=1)
     pred_recon_known = torch.bmm(pred_known.unsqueeze(1), tensors["R_batched"]).squeeze(1)
-    loss_compo = loss__mse(pred_ext, tensors["y_ext"])
-    loss_recon = loss__mse(pred_recon_known, tensors["target_recon_known"])
+    loss_compo = s03_train.loss__mse(pred_ext, tensors["y_ext"])
+    loss_recon = s03_train.loss__mse(pred_recon_known, tensors["target_recon_known"])
     no_ood = (tensors["y_ood_mass"] <= 1e-8).float()
     fp_ood = ((pred_ood ** 2) * no_ood).mean()
-    mse_ood = loss__mse(pred_ood, tensors["y_ood_mass"])
+    mse_ood = s03_train.loss__mse(pred_ood, tensors["y_ood_mass"])
     loss_ood = mse_ood + 0.25 * fp_ood
     loss_total = lmda_compo * loss_compo + lmda_recon * loss_recon + lmda_ood * loss_ood
     return {"loss_total": loss_total, "loss_compo": loss_compo, "loss_recon": loss_recon, "loss_ood": loss_ood, "loss_ood_mse": mse_ood, "loss_ood_fp": fp_ood}
 
 
-def grad_norm(model: nn.Module) -> float:
+def grad_norm(model):
     """Compute global L2 gradient norm."""
     total = 0.0
     for p in model.parameters():
@@ -179,8 +151,7 @@ def grad_norm(model: nn.Module) -> float:
             continue
         val = float(p.grad.detach().data.norm(2).cpu())
         total += val * val
-    return math.sqrt(total)
-
+    return total ** 0.5
 
 def set_optimizer_lr(optimizer: torch.optim.Optimizer, lr: float) -> None:
     for group in optimizer.param_groups:
@@ -192,20 +163,20 @@ def set_optimizer_lr(optimizer: torch.optim.Optimizer, lr: float) -> None:
 # ============================================================
 
 
-def df_metrics_by_sample(df_true: pd.DataFrame, df_pred: pd.DataFrame, df_recon_true: Optional[pd.DataFrame] = None, df_recon_pred: Optional[pd.DataFrame] = None) -> pd.DataFrame:
+def df_metrics_by_sample(df_true, df_pred, df_recon_true=None, df_recon_pred=None):
     """Per-sample composition/reconstruction metrics."""
     df_pred = df_pred.reindex_like(df_true).fillna(0.0)
     rows = []
     for sid in df_true.index:
         row = {"sample_id": sid}
-        row["composition_MSE"] = float(np.mean((df_true.loc[sid].values - df_pred.loc[sid].values) ** 2))
-        row["composition_Cosine"] = calc__cos(df_true.loc[[sid]], df_pred.loc[[sid]])
-        row["composition_R2"] = calc___R2(df_true.loc[[sid]], df_pred.loc[[sid]])
+        row["composition_MSE"]    = float(np.mean((df_true.loc[sid].values - df_pred.loc[sid].values) ** 2))
+        row["composition_Cosine"] = s04_util.calc__cos(df_true.loc[[sid]], df_pred.loc[[sid]])
+        row["composition_R2"]     = s04_util.calc___R2(df_true.loc[[sid]], df_pred.loc[[sid]])
         if df_recon_true is not None and df_recon_pred is not None:
             rp = df_recon_pred.reindex_like(df_recon_true).fillna(0.0)
             row["reconstruction_MSE"] = float(np.mean((df_recon_true.loc[sid].values - rp.loc[sid].values) ** 2))
-            row["reconstruction_Cosine"] = calc__cos(df_recon_true.loc[[sid]], rp.loc[[sid]])
-            row["reconstruction_R2"] = calc___R2(df_recon_true.loc[[sid]], rp.loc[[sid]])
+            row["reconstruction_Cosine"] = s04_util.calc__cos(df_recon_true.loc[[sid]], rp.loc[[sid]])
+            row["reconstruction_R2"] = s04_util.calc___R2(df_recon_true.loc[[sid]], rp.loc[[sid]])
         rows.append(row)
     return pd.DataFrame(rows).set_index("sample_id")
 
@@ -241,11 +212,11 @@ def summarize_eval_pair(batch: Dict[str, Any], res: Dict[str, Any], depth: str, 
         "n_samples": int(true_compo.shape[0]),
         "n_with_ood": int(np.sum(has_ood)),
         "MSE": float(np.mean((tvals - pvals) ** 2)) if tvals.size else float("nan"),
-        "R2": calc___R2(tvals, pvals),
+        "R2": s04_util.calc___R2(tvals, pvals),
         "F1": f1_flat(tvals, pvals, thr=0.01),
-        "Cosine": calc__cos(tvals, pvals),
+        "Cosine": s04_util.calc__cos(tvals, pvals),
         "ood_MSE": float(np.mean((ood_true - ood_pred) ** 2)),
-        "ood_R2": calc___R2(ood_true, ood_pred),
+        "ood_R2": s04_util.calc___R2(ood_true, ood_pred),
         "ood_F1": f1_flat(ood_true, ood_pred, thr=0.01),
         "ood_pred_mean": float(np.mean(ood_pred)),
         "ood_true_mean": float(np.mean(ood_true)),
@@ -267,7 +238,7 @@ def grouped_composition_metrics(df_true: pd.DataFrame, df_pred: pd.DataFrame, ha
         keep = cell_mask.iloc[rows].to_numpy(dtype=bool)
         t = df_true.iloc[rows].to_numpy(dtype=float)[keep]
         p = df_pred.iloc[rows].to_numpy(dtype=float)[keep]
-        out[label] = (calc___R2(t, p), f1_flat(t, p, thr=0.01)) if t.size else (float("nan"), float("nan"))
+        out[label] = (s04_util.calc___R2(t, p), f1_flat(t, p, thr=0.01)) if t.size else (float("nan"), float("nan"))
     return out
 
 
@@ -439,8 +410,7 @@ def plot_grid_ood_scatter(all_records: List[Dict[str, Any]], out_png: Path) -> N
                 "pred_ood_mass": float(ood.loc[sid, "ood_mass_pred"]),
             })
     df = pd.DataFrame(rows)
-    if df.empty:
-        return
+    if df.empty: return
     depth_bins = ["100-400", "401-2000", "2001-7000", "7000-100000"]
     noise_bins = ["0.85-0.90", "0.90-0.95", "0.95-1.00"]
     colors = {"none": "#777777", "cosmic": "#377eb8", "seen_denovo": "#4daf4a", "leaveout_denovo": "#984ea3"}
@@ -461,7 +431,7 @@ def plot_grid_ood_scatter(all_records: List[Dict[str, Any]], out_png: Path) -> N
                     continue
                 ax.scatter(g["true_ood_mass"], g["pred_ood_mass"], s=8, alpha=0.36, c=colors[src], edgecolors="none", linewidths=0, label=labels[src])
                 if src != "none":
-                    r2 = calc___R2(g["true_ood_mass"].values, g["pred_ood_mass"].values)
+                    r2 = s04_util.calc___R2(g["true_ood_mass"].values, g["pred_ood_mass"].values)
                     f1 = f1_flat(g["true_ood_mass"].values, g["pred_ood_mass"].values, thr=0.01)
                     txt_lines.append(f"{src}: R2={r2:.3f}, F1={f1:.3f}")
             if txt_lines:
@@ -489,20 +459,20 @@ def eval_one_epoch(
     epoch: int,
     sample_seen: int,
     simplex: str = "softmax",
-    timer: Optional[StepTimer] = None,
+    timer: Optional[s03_train.StepTimer] = None,
 ) -> pd.DataFrame:
     """Run complete evaluation and save tables/plots."""
     model.eval()
-    ensure_dir(out_result_epoch)
-    print_log(f"eval epoch={epoch:04d}: loading {len(eval_paths)} batches", path_log, print_time=True)
-    meter = ProgressMeter(total=len(eval_paths), label=f"eval epoch={epoch:04d}", path_log=path_log, every=max(1, len(eval_paths) // 10))
+    s03_train.ensure_dir(out_result_epoch)
+    s03_train.print_log(f"eval epoch={epoch:04d}: loading {len(eval_paths)} batches", path_log, print_time=True)
+    meter = s03_train.ProgressMeter(total=len(eval_paths), label=f"eval epoch={epoch:04d}", path_log=path_log, every=max(1, len(eval_paths) // 10))
     summary_rows: List[Dict[str, Any]] = []
     all_records: List[Dict[str, Any]] = []
     sample_metric_rows: List[pd.DataFrame] = []
 
     for i, rec in enumerate(eval_paths, start=1):
         with (timer.block("s05_Train.py", "eval_one_epoch", "load_eval_pkl", epoch=epoch, batch=i, mode=str(rec.get("ood_source", "mixed"))) if timer else contextlib.nullcontext()):
-            batch = load_pickle(Path(rec["pkl"]))
+            batch = s03_train.load_pickle(Path(rec["pkl"]))
         for mode in ["full", "high_prior"]:
             with (timer.block("s05_Train.py", "infer_batch", "forward_eval", epoch=epoch, batch=i, mode=mode, n_ref=batch["R_refsigpool"].shape[0]) if timer else contextlib.nullcontext()):
                 res = infer_batch(model, batch, device=device, mode=mode, simplex=simplex)
@@ -567,24 +537,10 @@ def eval_one_epoch(
             df_sm = pd.DataFrame()
 
     with (timer.block("s05_Train.py", "eval_one_epoch", "plot_eval", epoch=epoch) if timer else contextlib.nullcontext()):
-        plot_grid_compo_scatter(
-            all_records,
-            out_plot_dir / f"epoch_{epoch:04d}_1_compo_scatter_full_spectra.png",
-            mode="full",
-            title=f"SigFormer full-reference composition scatter | epoch {epoch:04d}",
-        )
-        plot_grid_compo_scatter(
-            all_records,
-            out_plot_dir / f"epoch_{epoch:04d}_2_compo_scatter_high_prior.png",
-            mode="high_prior",
-            title=f"SigFormer high-prior composition scatter | epoch {epoch:04d}",
-        )
+        plot_grid_compo_scatter( all_records, out_plot_dir / f"epoch_{epoch:04d}_1_compo_scatter_full_spectra.png", mode="full", title=f"SigFormer full-reference composition scatter | epoch {epoch:04d}",)
+        plot_grid_compo_scatter( all_records, out_plot_dir / f"epoch_{epoch:04d}_2_compo_scatter_high_prior.png", mode="high_prior", title=f"SigFormer high-prior composition scatter | epoch {epoch:04d}",)
         if not df_sm.empty:
-            plot_hist_metrics(
-                df_sm[df_sm["mode"] == "high_prior"],
-                out_plot_dir / f"epoch_{epoch:04d}_3_sample_metric_hist_high_prior.png",
-                title=f"Per-sample metrics, high prior | epoch {epoch:04d}",
-            )
+            plot_hist_metrics( df_sm[df_sm["mode"] == "high_prior"], out_plot_dir / f"epoch_{epoch:04d}_3_sample_metric_hist_high_prior.png", title=f"Per-sample metrics, high prior | epoch {epoch:04d}",)
         plot_grid_ood_scatter(all_records, out_plot_dir / f"epoch_{epoch:04d}_4_ood_pred_true_scatter_by_source.png")
     meter.update(len(eval_paths), force=True)
     model.train()
@@ -600,14 +556,14 @@ def eval_one_epoch(
 # parse arguments
 # ============================================================
 
-default_seed = (int(datetime.now().strftime("%Y%m%d%H%M%S"))
+default_seed = (int(dt.datetime.now().strftime("%Y%m%d%H%M%S"))
                 + random.randint(0, 999999)) % (2**32)
 
 parser = argparse.ArgumentParser(description="Train SigFormer on synthetic mutational-signature data")
 parser.add_argument("--out_dir", default="run_09_sigformer_v9")
 parser.add_argument("--device", default="cuda")
 parser.add_argument("--seed", type=int, default=default_seed)
-parser.add_argument("--reference_path", default="", help="Preferred v8.3 option: one fundamental SBS96 reference (COSMIC alone or COSMIC + custom/de-novo signatures).")
+parser.add_argument("--reference_path", default="", help="Preferred option: one fundamental SBS96 reference (COSMIC alone or COSMIC + custom/de-novo signatures).")
 parser.add_argument("--reference_paths", default="", help="Comma-separated fundamental SBS96 references; rows are merged with first occurrence of each signature retained.")
 parser.add_argument("--cosmic_path", default="", help="Backward-compatible alias for --reference_path.")
 parser.add_argument("--cosmic_paths", default="", help="Backward-compatible alias for --reference_paths; 'all' keeps the historical bundled-COSMIC behavior.")
@@ -631,18 +587,18 @@ parser.add_argument("--model_smp_ref_n_lyr", type=int, default=1)
 parser.add_argument("--model_dropout", type=float, default=0.10)
 parser.add_argument("--model_mlp_ratio", type=float, default=4.0)
 parser.add_argument("--residual_logit_bias_init", type=float, default=-2.0)
-parser.add_argument("--residual_evidence", type=str2bool, default=True, help="Accepted for run-script compatibility; residual token is controlled by model use_tok_ood.")
+parser.add_argument("--residual_evidence", type=s03_train.str2bool, default=True, help="Accepted for run-script compatibility; residual token is controlled by model use_tok_ood.")
 parser.add_argument("--residual_evidence_scale", type=float, default=50000.0, help="Accepted for run-script compatibility; current core uses internal depth scaling.")
 parser.add_argument("--pretrained", default="")
-parser.add_argument("--amp", type=str2bool, default=True)
+parser.add_argument("--amp", type=s03_train.str2bool, default=True)
 parser.add_argument("--log_points_per_epoch", type=int, default=200)
-parser.add_argument("--profile_timing", type=str2bool, default=False, help="Record train/eval timing by script/function/stage.")
+parser.add_argument("--profile_timing", type=s03_train.str2bool, default=False, help="Record train/eval timing by script/function/stage.")
 parser.add_argument("--profile_batch_every", type=int, default=1, help="Record timing every N batches when profiling is enabled.")
 parser.add_argument("--eval_every", type=int, default=10)
 parser.add_argument("--eval_n_bch", type=int, default=15)
 parser.add_argument("--eval_bch_size", type=int, default=0)
-parser.add_argument("--eval_quick", type=str2bool, default=False, help="Quick eval: one depth/noise tile but all OOD-source categories.")
-parser.add_argument("--rebuild_eval", type=str2bool, default=False)
+parser.add_argument("--eval_quick", type=s03_train.str2bool, default=False, help="Quick eval: one depth/noise tile but all OOD-source categories.")
+parser.add_argument("--rebuild_eval", type=s03_train.str2bool, default=False)
 parser.add_argument("--n_mock", type=int, default=64, help="train-seen mock de novo signatures")
 parser.add_argument("--n_mock_leaveout", type=int, default=16, help="leaveout mock de novo reserved for OOD evaluation only")
 parser.add_argument("--n_cosmic_per_batch", type=int, default=65, help="COSMIC refs sampled per train/eval batch.")
@@ -651,8 +607,8 @@ parser.add_argument("--mock_max_trials", type=int, default=250000)
 parser.add_argument("--mock_combo_bank_size", type=int, default=1024)
 parser.add_argument("--mock_cosine_max", type=float, default=0.80)
 parser.add_argument("--mock_combo_cosine_max", type=float, default=0.88)
-parser.add_argument("--perturb_basis", type=str2bool, default=True)
-parser.add_argument("--eval_perturb_basis", type=str2bool, default=False)
+parser.add_argument("--perturb_basis", type=s03_train.str2bool, default=True)
+parser.add_argument("--eval_perturb_basis", type=s03_train.str2bool, default=False)
 parser.add_argument("--basis_perturb_conc", type=float, default=50000.0)
 parser.add_argument("--basis_perturb_mix", type=float, default=0.020)
 parser.add_argument("--basis_perturb_mix_denovo", type=float, default=None, help="Optional separate perturb mix for de novo refs.")
@@ -664,28 +620,8 @@ parser.add_argument("--train_ood_cosmic_fraction", type=float, default=None, hel
 parser.add_argument("--ood_min_compo", type=float, default=0.05, help="Minimum forced OOD mass for generated OOD samples.")
 parser.add_argument("--save_every", type=int, default=10)
 parser.add_argument("--num_threads", type=int, default=8)
-parser.add_argument("--smoke", type=str2bool, default=False, help="Run a one-batch CPU/GPU sanity check with a tiny model/data bank.")
 args = parser.parse_args()
 
-if args.smoke:
-    args.n_eps = min(args.n_eps, 1)
-    args.n_bch = min(args.n_bch, 1)
-    args.bch_size = min(args.bch_size, 5)
-    args.eval_every = 1
-    args.eval_n_bch = min(args.eval_n_bch, 1)
-    args.eval_bch_size = min(int(args.eval_bch_size or args.bch_size), 5)
-    args.eval_quick = True
-    args.n_mock = min(args.n_mock, 8)
-    args.n_mock_leaveout = min(args.n_mock_leaveout, 3)
-    args.model_d_model = min(args.model_d_model, 32)
-    args.model_n_heads = min(args.model_n_heads, 4)
-    args.model_smp_n_lyr = min(args.model_smp_n_lyr, 1)
-    args.model_ref_n_lyr = min(args.model_ref_n_lyr, 1)
-    args.model_smp_ref_n_lyr = min(args.model_smp_ref_n_lyr, 1)
-    # Historical v8.0 smoke-loss weights are fixed so --smoke remains a
-    # backward-regression test even though normal v8.2 training defaults changed.
-    args.lambda_compo = 3.0
-    args.lambda_recon = 1.0
 
 # One primary seed, explicit deterministic sub-streams.  We seed legacy/global
 # generators only where third-party code still depends on them; all SigFormer
@@ -694,16 +630,12 @@ def _seed_for(*parts: Any) -> int:
     payload = "|".join(map(str, (int(args.seed),) + parts)).encode("utf-8")
     return int.from_bytes(hashlib.blake2b(payload, digest_size=8).digest(), "little") % (2**31 - 1)
 
-SEED_STREAMS = {
-    "python": int(args.seed) if args.smoke else _seed_for("python"),
-    "numpy_legacy": int(args.seed) if args.smoke else _seed_for("numpy_legacy"),
-    "torch_cpu": int(args.seed) if args.smoke else _seed_for("torch_cpu"),
-    "torch_cuda": int(args.seed) if args.smoke else _seed_for("torch_cuda"),
-    # Smoke mode is a v8.0 backward-regression test; normal v8.2 training keeps
-    # independent derived RNG streams.
-    "reference_bank": int(args.seed) + 17 if args.smoke else _seed_for("reference_bank"),
-    "evaluation": int(args.seed) + 200919 if args.smoke else _seed_for("evaluation"),
-}
+SEED_STREAMS = {"python": _seed_for("python"),
+          "numpy_legacy": _seed_for("numpy_legacy"),
+             "torch_cpu": _seed_for("torch_cpu"),
+            "torch_cuda": _seed_for("torch_cuda"),
+        "reference_bank": _seed_for("reference_bank"),
+            "evaluation": _seed_for("evaluation"),}
 random.seed(SEED_STREAMS["python"])
 np.random.seed(SEED_STREAMS["numpy_legacy"])
 torch.manual_seed(SEED_STREAMS["torch_cpu"])
@@ -727,9 +659,9 @@ PATH_check_pts = PATH_out__main / "3_model_weights"
 PATH_eval_outs = PATH_out__main / "4_eval_result"
 PATH_eval_figs = PATH_out__main / "5_eval_plots"
 for p in [PATH_out__main, PATH_code_back, PATH_train_dat, PATH_check_pts, PATH_eval_outs, PATH_eval_figs]:
-    ensure_dir(p)
+    s03_train.ensure_dir(p)
 
-TIMER = StepTimer(
+TIMER = s03_train.StepTimer(
     enabled=bool(args.profile_timing),
     out_dir=PATH_out__main,
     path_log=PATH_train_log,
@@ -737,101 +669,10 @@ TIMER = StepTimer(
     batch_every=max(1, int(args.profile_batch_every)),
 )
 
-print_log("=" * 88, PATH_train_log, print_time=True)
-print_log("SigFormer training run started", PATH_train_log, print_time=True)
-print_log("=" * 88, PATH_train_log, print_time=True)
-print_log(f"primary random seed is {args.seed}; derived streams={json.dumps(SEED_STREAMS, sort_keys=True)}", PATH_train_log, print_time=True)
-print_log(f"args: {json.dumps(json_safe(vars(args)), ensure_ascii=False, indent=2)}", PATH_train_log, print_time=False)
-with open(PATH_out__main / "run_config.json", "w", encoding="utf-8") as f:
-    json.dump(json_safe(vars(args)), f, indent=2, ensure_ascii=False)
-copy_run_sources(PATH_code_back, PATH_train_log)
-
-
-# ============================================================
-# build ref bank and eval data
-# ============================================================
-
-# Reference construction is orchestrated here, while all profile/count generation
-# is delegated to s02_Data.  There is intentionally no second generator in s03.
-COSMIC_PATHS = parse_cosmic_paths(args)
-_cosmic_frames = []
-_seen = set()
-for _path in COSMIC_PATHS:
-    _path = Path(_path)
-    if not _path.is_absolute():
-        _path = (Path(__file__).resolve().parents[1] / "resource" / _path).resolve()
-    _df = data_v9.standardize_refsig(data_v9.get_COSMIC(path=str(_path)))
-    _keep = [x for x in _df.index if str(x) not in _seen]
-    _cosmic_frames.append(_df.loc[_keep])
-    _seen.update(map(str, _keep))
-R_COSMIC = data_v9.standardize_refsig(pd.concat(_cosmic_frames, axis=0))
-_n_seen, _n_leave = int(args.n_mock), int(args.n_mock_leaveout)
-R_GRAND, M_GRAND = data_v9.build_grand_ref_pool(
-    R_COSMIC, n_mock=_n_seen + _n_leave, random_state=SEED_STREAMS["reference_bank"], verbose=False,
-    max_trials=int(args.mock_max_trials), combo_bank_size=int(args.mock_combo_bank_size),
-    cosine_max=float(args.mock_cosine_max), combo_cosine_max=float(args.mock_combo_cosine_max),
-)
-M_GRAND = M_GRAND.copy()
-M_GRAND["is_seen_denovo"] = False
-M_GRAND["is_leaveout_denovo"] = False
-_mock_names = M_GRAND.index[M_GRAND["is_mock"].fillna(False).astype(bool)].tolist()
-M_GRAND.loc[_mock_names[:_n_seen], "is_seen_denovo"] = True
-M_GRAND.loc[_mock_names[_n_seen:_n_seen + _n_leave], "is_leaveout_denovo"] = True
-M_GRAND["ref_role"] = np.where(M_GRAND["is_cosmic"].fillna(False), "cosmic",
-                       np.where(M_GRAND["is_leaveout_denovo"], "leaveout_denovo", "seen_denovo"))
-_keep_train = ~M_GRAND["is_leaveout_denovo"].astype(bool)
-R_TRAIN, M_TRAIN = R_GRAND.loc[_keep_train].copy(), M_GRAND.loc[_keep_train].copy()
-with open(PATH_out__main / "ref_bank.pkl", "wb") as _f:
-    pickle.dump({"R_grand": R_GRAND, "M_grand": M_GRAND, "cosmic_paths": [str(x) for x in COSMIC_PATHS]}, _f)
-R_GRAND.to_csv(PATH_out__main / "ref_bank__R_grand.tsv", sep="\t")
-M_GRAND.to_csv(PATH_out__main / "ref_bank__M_grand.tsv", sep="\t")
-print_log(f"training ref bank: n_ref={R_TRAIN.shape[0]} (fundamental + train-seen mocks; leaveout mocks excluded)", PATH_train_log, print_time=True)
-
-# Fixed evaluation batches are also generated only through s02_Data.generate_single_batch.
-_manifest = PATH_train_dat / "eval_manifest.tsv"
-if _manifest.exists() and not args.rebuild_eval:
-    EVAL_PATHS = pd.read_csv(_manifest, sep="\t").to_dict("records")
-else:
-    ensure_dir(PATH_train_dat)
-    EVAL_PATHS, _k = [], 0
-    for _rec in eval_configs(int(args.eval_bch_size or args.bch_size), quick=bool(args.eval_quick), ood_min_compo=float(args.ood_min_compo)):
-        for _j in range(int(args.eval_n_bch)):
-            _cfg = copy.deepcopy(_rec["config"])
-            _cfg["n_cosmic_per_batch"] = int(args.n_cosmic_per_batch)
-            _cfg["n_seen_denovo_per_batch"] = int(args.n_seen_denovo_per_batch)
-            _cfg["force_ood_role"] = "" if _rec["ood_source"] == "none" else _rec["ood_source"]
-            _cfg["perturb_basis"] = bool(args.eval_perturb_basis)
-            _cfg["basis_perturb_conc"] = float(args.basis_perturb_conc)
-            _cfg["basis_perturb_mix"] = float(args.basis_perturb_mix)
-            _cfg["basis_perturb_mix_denovo"] = args.basis_perturb_mix_denovo
-            if args.smoke:
-                _batch = data_v9.generate_train_eval_batch_v80(
-                    R_GRAND, M_GRAND, config=_cfg, random_state=int(args.seed) + 200919 + _k,
-                    batch_id=f"eval_{_k:05d}", ood_source_mode=_rec["ood_source"],
-                    basis_perturb=bool(args.eval_perturb_basis),
-                    basis_perturb_conc=float(args.basis_perturb_conc),
-                    basis_perturb_mix=float(args.basis_perturb_mix),
-                    basis_perturb_mix_denovo=args.basis_perturb_mix_denovo)
-            else:
-                _batch = data_v9.generate_single_batch(R_GRAND, M_GRAND, config=_cfg,
-                    random_state=_seed_for("eval", _k), batch_id=f"eval_{_k:05d}")
-            _dir = ensure_dir(PATH_train_dat / f"src_{_rec['ood_source']}__depth_{_rec['depth'].replace('-', '_')}__noise_{_rec['noise'].replace('.', 'p').replace('-', '_')}")
-            _written = data_v9.export_batch(_batch, str(_dir), prefix=f"eval_{_k:05d}", formats=("pkl", "tsv"), sigprofiler=True)
-            EVAL_PATHS.append({"depth": _rec["depth"], "noise": _rec["noise"], "ood_source": _rec["ood_source"],
-                               "batch_id": f"eval_{_k:05d}", "pkl": _written["pkl"], "sigprofiler": _written.get("sigprofiler", "")})
-            _k += 1
-    pd.DataFrame(EVAL_PATHS).to_csv(_manifest, sep="\t", index=False)
-
-
-# ============================================================
-# initialize model / optimizer
-# ============================================================
-
-if args.device == "cuda" and not torch.cuda.is_available():
-    print_log("requested cuda but no CUDA is visible; falling back to CPU", PATH_train_log, print_time=True)
-DEVICE = torch.device("cuda" if args.device == "cuda" and torch.cuda.is_available() else "cpu")
-TIMER.set_device(DEVICE)
-
+s03_train.print_log("=" * 88, PATH_train_log, print_time=True)
+s03_train.print_log("SigFormer training run started", PATH_train_log, print_time=True)
+s03_train.print_log("=" * 88, PATH_train_log, print_time=True)
+s03_train.print_log(f"primary random seed is {args.seed}; derived streams={json.dumps(SEED_STREAMS, sort_keys=True)}", PATH_train_log, print_time=True)
 _pretrained_ckpt = torch.load(args.pretrained, map_location="cpu") if args.pretrained else None
 _pre_args = _pretrained_ckpt.get("args", {}) if isinstance(_pretrained_ckpt, dict) else {}
 # A fine-tuning run inherits architecture-defining checkpoint settings so a
@@ -850,20 +691,113 @@ _model_cfg = dict(
     residual_init="zero_sample_depth",
     ood_lg_bias_init=float(_pre_args.get("residual_logit_bias_init", args.residual_logit_bias_init)),
 )
-MODEL = SigFormerCore(**_model_cfg)
+
+# Persist the architecture used by s01_core.SigFormerCore in logs, run_config and checkpoints.
+args.model_d_model = _model_cfg["d_model"]
+args.model_n_heads = _model_cfg["n_heads"]
+args.model_smp_n_lyr = _model_cfg["n_L_smp"]
+args.model_ref_n_lyr = _model_cfg["n_L_ref"]
+args.model_smp_ref_n_lyr = _model_cfg["n_L_smp_ref"]
+args.model_mlp_ratio = _model_cfg["mlp_ratio"]
+args.model_dropout = _model_cfg["dropout"]
+args.simplex = _model_cfg["simplex"]
+args.residual_evidence = _model_cfg["use_tok_ood"]
+args.residual_logit_bias_init = _model_cfg["ood_lg_bias_init"]
+
+s03_train.print_log(f"args: {json.dumps(s03_train.json_safe(vars(args)), ensure_ascii=False, indent=2)}", PATH_train_log, print_time=False)
+with open(PATH_out__main / "run_config.json", "w", encoding="utf-8") as f:
+    json.dump(s03_train.json_safe(vars(args)), f, indent=2, ensure_ascii=False)
+s03_train.copy_run_sources(PATH_code_back, PATH_train_log)
+
+
+# ============================================================
+# build ref bank and eval data
+# ============================================================
+
+# Reference construction is orchestrated here, while all profile/count generation
+# is delegated to s02_Data.  There is intentionally no second generator in s03.
+COSMIC_PATHS = s03_train.parse_cosmic_paths(args)
+_cosmic_frames = []
+_seen = set()
+for _path in COSMIC_PATHS:
+    _path = Path(_path)
+    if not _path.is_absolute():
+        _path = (Path(__file__).resolve().parents[1] / "resource" / _path).resolve()
+    _df = s02_data.standardize_refsig(s02_data.get_COSMIC(path=str(_path)))
+    _keep = [x for x in _df.index if str(x) not in _seen]
+    _cosmic_frames.append(_df.loc[_keep])
+    _seen.update(map(str, _keep))
+R_COSMIC = s02_data.standardize_refsig(pd.concat(_cosmic_frames, axis=0))
+_n_seen, _n_leave = int(args.n_mock), int(args.n_mock_leaveout)
+R_GRAND, M_GRAND = s02_data.build_grand_ref_pool(
+    R_COSMIC, n_mock=_n_seen + _n_leave, random_state=SEED_STREAMS["reference_bank"], verbose=False,
+    max_trials=int(args.mock_max_trials), combo_bank_size=int(args.mock_combo_bank_size),
+    cosine_max=float(args.mock_cosine_max), combo_cosine_max=float(args.mock_combo_cosine_max),
+)
+M_GRAND = M_GRAND.copy()
+M_GRAND["is_seen_denovo"] = False
+M_GRAND["is_leaveout_denovo"] = False
+_mock_names = M_GRAND.index[M_GRAND["is_mock"].fillna(False).astype(bool)].tolist()
+M_GRAND.loc[_mock_names[:_n_seen], "is_seen_denovo"] = True
+M_GRAND.loc[_mock_names[_n_seen:_n_seen + _n_leave], "is_leaveout_denovo"] = True
+M_GRAND["ref_role"] = np.where(M_GRAND["is_cosmic"].fillna(False), "cosmic",
+                       np.where(M_GRAND["is_leaveout_denovo"], "leaveout_denovo", "seen_denovo"))
+_keep_train = ~M_GRAND["is_leaveout_denovo"].astype(bool)
+R_TRAIN, M_TRAIN = R_GRAND.loc[_keep_train].copy(), M_GRAND.loc[_keep_train].copy()
+with open(PATH_out__main / "ref_bank.pkl", "wb") as _f:
+    pickle.dump({"R_grand": R_GRAND, "M_grand": M_GRAND, "cosmic_paths": [str(x) for x in COSMIC_PATHS]}, _f)
+R_GRAND.to_csv(PATH_out__main / "ref_bank__R_grand.tsv", sep="\t")
+M_GRAND.to_csv(PATH_out__main / "ref_bank__M_grand.tsv", sep="\t")
+s03_train.print_log(f"training ref bank: n_ref={R_TRAIN.shape[0]} (fundamental + train-seen mocks; leaveout mocks excluded)", PATH_train_log, print_time=True)
+
+# Fixed evaluation batches are also generated only through s02_Data.generate_single_batch.
+_manifest = PATH_train_dat / "eval_manifest.tsv"
+if _manifest.exists() and not args.rebuild_eval:
+    EVAL_PATHS = pd.read_csv(_manifest, sep="\t").to_dict("records")
+else:
+    s03_train.ensure_dir(PATH_train_dat)
+    EVAL_PATHS, _k = [], 0
+    for _rec in s03_train.eval_configs(int(args.eval_bch_size or args.bch_size), quick=bool(args.eval_quick), ood_min_compo=float(args.ood_min_compo)):
+        for _j in range(int(args.eval_n_bch)):
+            _cfg = copy.deepcopy(_rec["config"])
+            _cfg["n_cosmic_per_batch"] = int(args.n_cosmic_per_batch)
+            _cfg["n_seen_denovo_per_batch"] = int(args.n_seen_denovo_per_batch)
+            _cfg["force_ood_role"] = "" if _rec["ood_source"] == "none" else _rec["ood_source"]
+            _cfg["perturb_basis"] = bool(args.eval_perturb_basis)
+            _cfg["basis_perturb_conc"] = float(args.basis_perturb_conc)
+            _cfg["basis_perturb_mix"] = float(args.basis_perturb_mix)
+            _cfg["basis_perturb_mix_denovo"] = args.basis_perturb_mix_denovo
+            _batch = s02_data.generate_single_batch(R_GRAND, M_GRAND, config=_cfg, random_state=_seed_for("eval", _k), batch_id=f"eval_{_k:05d}")
+            _dir = s03_train.ensure_dir(PATH_train_dat / f"src_{_rec['ood_source']}__depth_{_rec['depth'].replace('-', '_')}__noise_{_rec['noise'].replace('.', 'p').replace('-', '_')}")
+            _written = s02_data.export_batch(_batch, str(_dir), prefix=f"eval_{_k:05d}", formats=("pkl", "tsv"), sigprofiler=True)
+            EVAL_PATHS.append({"depth": _rec["depth"], "noise": _rec["noise"], "ood_source": _rec["ood_source"],
+                               "batch_id": f"eval_{_k:05d}", "pkl": _written["pkl"], "sigprofiler": _written.get("sigprofiler", "")})
+            _k += 1
+    pd.DataFrame(EVAL_PATHS).to_csv(_manifest, sep="\t", index=False)
+
+
+# ============================================================
+# initialize model / optimizer
+# ============================================================
+
+if args.device == "cuda" and not torch.cuda.is_available():
+    s03_train.print_log("requested cuda but no CUDA is visible; falling back to CPU", PATH_train_log, print_time=True)
+DEVICE = torch.device("cuda" if args.device == "cuda" and torch.cuda.is_available() else "cpu")
+TIMER.set_device(DEVICE)
+
+MODEL = s01_core.SigFormerCore(**_model_cfg)
 if _pretrained_ckpt is not None:
     state = _pretrained_ckpt.get("model_state", _pretrained_ckpt)
     state = {k.replace("module.", "", 1): v for k, v in state.items() if torch.is_tensor(v)}
     MODEL.load_state_dict(state, strict=True)
-    args.simplex = _model_cfg["simplex"]
-    print_log(f"loaded pretrained weights for fine-tuning from {args.pretrained}", PATH_train_log, print_time=True)
+    s03_train.print_log(f"loaded pretrained weights for fine-tuning from {args.pretrained}", PATH_train_log, print_time=True)
 
 MODEL = MODEL.to(DEVICE)
 
 OPTIM = torch.optim.AdamW(MODEL.parameters(), lr=float(args.lr_base), weight_decay=float(args.weight_decay))
 use_amp = bool(args.amp and DEVICE.type == "cuda")
 SCALER = torch.cuda.amp.GradScaler(enabled=use_amp)
-CUR = curriculum(
+CUR = s03_train.curriculum(
     ep_total=int(args.n_eps),
     bch_per_ep=int(args.n_bch),
     bch_size=int(args.bch_size),
@@ -886,14 +820,14 @@ CUR = curriculum(
     n_seen_denovo_per_batch=int(args.n_seen_denovo_per_batch),
 )
 
-print_log("model initialized", PATH_train_log, print_time=True)
-print_log(str(model_without_parallel(MODEL)), PATH_train_log, print_time=False)
-param_df = model_parameter_summary(MODEL)
+s03_train.print_log("model initialized", PATH_train_log, print_time=True)
+s03_train.print_log(str(s03_train.model_without_parallel(MODEL)), PATH_train_log, print_time=False)
+param_df = s03_train.model_parameter_summary(MODEL)
 param_df.to_csv(PATH_out__main / "model_parameter_summary.tsv", sep="\t", index=False)
 trainable = int(param_df.loc[param_df["trainable"], "n_parameters"].sum())
 total = int(param_df["n_parameters"].sum())
 size_mb = float(param_df["size_MB_fp32"].sum())
-print_log(f"model parameters: total={total:,}, trainable={trainable:,}, non_trainable={total-trainable:,}, fp32_size={size_mb:.2f} MB", PATH_train_log, print_time=True)
+s03_train.print_log(f"model parameters: total={total:,}, trainable={trainable:,}, non_trainable={total-trainable:,}, fp32_size={size_mb:.2f} MB", PATH_train_log, print_time=True)
 
 
 # ============================================================
@@ -908,7 +842,7 @@ log_every = max(1, int(args.n_bch) // 4)
 record_every = max(1, int(args.n_bch) // max(1, int(args.log_points_per_epoch)))
 
 header = "time                 epoch       batch       pct         loss      compo      recon        ood       grad         lr    ood%"
-print_log(header, PATH_train_log, print_time=False)
+s03_train.print_log(header, PATH_train_log, print_time=False)
 
 for epoch in range(1, int(args.n_eps) + 1):
     MODEL.train()
@@ -918,39 +852,24 @@ for epoch in range(1, int(args.n_eps) + 1):
     running = {"loss_total": [], "loss_compo": [], "loss_recon": [], "loss_ood": [], "grad_norm": []}
 
     for b in range(1, int(args.n_bch) + 1):
-        batch_seed = (int(args.seed) + epoch * 100000 + b + 1009) if args.smoke else _seed_for("train_batch", epoch, b)
+        batch_seed = _seed_for("train_batch", epoch, b)
         with TIMER.block("s02_Data.py", "generate_single_batch", "total", epoch=epoch, batch=b):
             _train_cfg = copy.deepcopy(cur_cfg["data_config"])
             _train_cfg["perturb_basis"] = bool(cur_cfg.get("perturb_basis", False))
             _train_cfg["basis_perturb_conc"] = float(cur_cfg.get("basis_perturb_conc", 50000.0))
             _train_cfg["basis_perturb_mix"] = float(cur_cfg.get("basis_perturb_mix", 0.020))
             _train_cfg["basis_perturb_mix_denovo"] = cur_cfg.get("basis_perturb_mix_denovo", None)
-            if args.smoke:
-                batch = data_v9.generate_train_eval_batch_v80(
-                    R_TRAIN, M_TRAIN, config=cur_cfg["data_config"], random_state=batch_seed,
-                    batch_id=f"train_ep{epoch:04d}_b{b:05d}", ood_source_mode="train_mixed",
-                    basis_perturb=bool(cur_cfg.get("perturb_basis", False)),
-                    basis_perturb_conc=float(cur_cfg.get("basis_perturb_conc", 50000.0)),
-                    basis_perturb_mix=float(cur_cfg.get("basis_perturb_mix", 0.020)),
-                    basis_perturb_mix_denovo=cur_cfg.get("basis_perturb_mix_denovo", None))
-            else:
-                batch = data_v9.generate_single_batch(R_TRAIN, M_TRAIN, config=_train_cfg, random_state=batch_seed,
-                                                      batch_id=f"train_ep{epoch:04d}_b{b:05d}")
+            batch = s02_data.generate_single_batch(R_TRAIN, M_TRAIN, config=_train_cfg, random_state=batch_seed,
+                                                  batch_id=f"train_ep{epoch:04d}_b{b:05d}")
         with TIMER.block("s05_Train.py", "batch_to_tensors", "dataframe_to_cuda_tensors", epoch=epoch, batch=b, n_ref=batch["R_refsigpool"].shape[0]):
             tensors = batch_to_tensors(batch, DEVICE, mode="high_prior")
         with TIMER.block("s05_Train.py", "optimizer", "zero_grad", epoch=epoch, batch=b):
             OPTIM.zero_grad(set_to_none=True)
         with torch.cuda.amp.autocast(enabled=use_amp):
-            with TIMER.block("s01_Core.py", "SigFormerCore.forward", "forward_train", epoch=epoch, batch=b, n_ref=batch["R_refsigpool"].shape[0]):
+            with TIMER.block("s01_Core.py", "s01_core.SigFormerCore.forward", "forward_train", epoch=epoch, batch=b, n_ref=batch["R_refsigpool"].shape[0]):
                 extra = MODEL(tensors["X"], tensors["R_batched"], simplex=args.simplex, ref_mask=tensors["ref_mask"], return_extra=True)
             with TIMER.block("s05_Train.py", "compute_losses_from_extra", "loss", epoch=epoch, batch=b):
-                losses = compute_losses_from_extra(
-                    extra,
-                    tensors,
-                    lmda_compo=float(cur_cfg["lmda_compo"]),
-                    lmda_recon=float(cur_cfg["lmda_recon"]),
-                    lmda_ood=float(cur_cfg["lmda_ood"]),
-                )
+                losses = compute_losses_from_extra(extra, tensors, lmda_compo=float(cur_cfg["lmda_compo"]), lmda_recon=float(cur_cfg["lmda_recon"]), lmda_ood=float(cur_cfg["lmda_ood"]),)
         with TIMER.block("s05_Train.py", "train_step", "backward", epoch=epoch, batch=b):
             SCALER.scale(losses["loss_total"]).backward()
         with TIMER.block("s05_Train.py", "train_step", "grad_clip_and_norm", epoch=epoch, batch=b):
@@ -984,75 +903,46 @@ for epoch in range(1, int(args.n_eps) + 1):
             curve_rows.append(row)
         if b % log_every == 0 or b == 1 or b == int(args.n_bch):
             pct = 100.0 * b / max(1, int(args.n_bch))
-            print_log(
-                f"{current_stamp():<20} {epoch:>4}/{args.n_eps:<4} {b:>6}/{args.n_bch:<6} {pct:>6.2f}% "
-                f"{np.mean(running['loss_total']):>10.6f} {np.mean(running['loss_compo']):>10.6f} "
-                f"{np.mean(running['loss_recon']):>10.6f} {np.mean(running['loss_ood']):>10.6f} "
-                f"{np.mean(running['grad_norm']):>10.4f} {cur_cfg['lr']:>10.3g} {100*cur_cfg['data_config']['pcOOD']:>6.1f}",
-                PATH_train_log,
-                print_time=False,
-            )
+            s03_train.print_log(f"{s03_train.current_stamp():<20} {epoch:>4}/{args.n_eps:<4} {b:>6}/{args.n_bch:<6} {pct:>6.2f}% "
+                      f"{np.mean(running['loss_total']):>10.6f} {np.mean(running['loss_compo']):>10.6f} "
+                      f"{np.mean(running['loss_recon']):>10.6f} {np.mean(running['loss_ood']):>10.6f} "
+                      f"{np.mean(running['grad_norm']):>10.4f} {cur_cfg['lr']:>10.3g} {100*cur_cfg['data_config']['pcOOD']:>6.1f}",
+                      PATH_train_log, print_time=False,)
 
         # Drop references promptly; long eval runs should not become memory hoarders.
         del batch, tensors, extra, losses
-        if b % 25 == 0:
-            gc.collect()
+        if b % 25 == 0: gc.collect()
 
     df_curve = pd.DataFrame(curve_rows)
     df_curve.to_csv(PATH_out__main / "learning_curve.tsv", sep="\t", index=False)
     eval_df_for_curve = pd.concat(eval_history, axis=0, ignore_index=True) if eval_history else None
-    plot_learn_curve(
-        df_curve,
-        PATH_out__main / "learning_curve.png",
-        df_eval=eval_df_for_curve,
-        finished_ep=epoch,
-        total_samples=int(args.n_eps) * int(args.n_bch) * int(args.bch_size),
-    )
+    s03_train.plot_learn_curve(df_curve, PATH_out__main / "learning_curve.png", df_eval=eval_df_for_curve, finished_ep=epoch, total_samples=int(args.n_eps) * int(args.n_bch) * int(args.bch_size),)
     plt.close("all")
-    print_log(f"epoch {epoch:04d} finished in {format_seconds(time.time() - ep_t0)}", PATH_train_log, print_time=True)
+    s03_train.print_log(f"epoch {epoch:04d} finished in {s03_train.format_seconds(time.time() - ep_t0)}", PATH_train_log, print_time=True)
     TIMER.flush()
     TIMER.log_epoch_summary(epoch)
 
     if epoch % int(args.save_every) == 0 or epoch == int(args.n_eps):
-        ckpt = {
-            "epoch": epoch,
-            "sample_seen": sample_seen,
-            "model_state": model_without_parallel(MODEL).state_dict(),
-            "optimizer_state": OPTIM.state_dict(),
-            "args": json_safe(vars(args)),
-            "curriculum": asdict(CUR.cfg),
-            "ref_bank_path": str(PATH_out__main / "ref_bank.pkl"),
-        }
+        ckpt = {"epoch": epoch,
+                "sample_seen": sample_seen,
+                "model_state": s03_train.model_without_parallel(MODEL).state_dict(),
+                "optimizer_state": OPTIM.state_dict(),
+                "args": s03_train.json_safe(vars(args)),
+                "curriculum": asdict(CUR.cfg),
+                "ref_bank_path": str(PATH_out__main / "ref_bank.pkl"),}
         torch.save(ckpt, PATH_check_pts / f"sigformer_v9_epoch_{epoch:04d}.pt")
-        print_log(f"checkpoint saved for epoch={epoch:04d}", PATH_train_log, print_time=True)
+        s03_train.print_log(f"checkpoint saved for epoch={epoch:04d}", PATH_train_log, print_time=True)
 
     if epoch % int(args.eval_every) == 0 or epoch == int(args.n_eps):
         out_result_epoch = PATH_eval_outs / f"epoch_{epoch:04d}"
-        df_eval = eval_one_epoch(
-            MODEL,
-            EVAL_PATHS,
-            DEVICE,
-            out_result_epoch,
-            PATH_eval_figs,
-            PATH_train_log,
-            epoch,
-            sample_seen,
-            simplex=args.simplex,
-            timer=TIMER,
-        )
+        df_eval = eval_one_epoch(MODEL, EVAL_PATHS, DEVICE, out_result_epoch, PATH_eval_figs, PATH_train_log, epoch, sample_seen, simplex=args.simplex, timer=TIMER,)
         eval_history.append(df_eval)
         TIMER.flush()
         TIMER.log_epoch_summary(epoch)
         pd.concat(eval_history, axis=0, ignore_index=True).to_csv(PATH_out__main / "eval_history.tsv", sep="\t", index=False)
         df_curve = pd.DataFrame(curve_rows)
-        plot_learn_curve(
-            df_curve,
-            PATH_out__main / "learning_curve.png",
-            df_eval=pd.concat(eval_history, axis=0, ignore_index=True),
-            finished_ep=epoch,
-            total_samples=int(args.n_eps) * int(args.n_bch) * int(args.bch_size),
-        )
+        s03_train.plot_learn_curve(df_curve, PATH_out__main / "learning_curve.png", df_eval=pd.concat(eval_history, axis=0, ignore_index=True), finished_ep=epoch, total_samples=int(args.n_eps) * int(args.n_bch) * int(args.bch_size),)
         plt.close("all")
-        print_log(header, PATH_train_log, print_time=False)
+        s03_train.print_log(header, PATH_train_log, print_time=False)
 
-print_log("training completed", PATH_train_log, print_time=True)
+s03_train.print_log("training completed", PATH_train_log, print_time=True)
